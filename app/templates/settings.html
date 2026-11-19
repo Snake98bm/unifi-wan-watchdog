@@ -39,6 +39,28 @@ textarea { font-family: ui-monospace, Consolas, monospace; font-size: 13px; min-
   {% else %}<p class="note">No watchdog SSH key yet (/data/ssh/id_ed25519.pub); see the README's port-bounce setup.</p>{% endif %}
   <p class="muted">Undo: the same command with <code>sh -s remove</code>.</p>
 </div>
+<div class="card set-top" id="api-tokens" style="margin-bottom: 16px;">
+  <h2>API tokens <span class="muted" style="font-size: 13px; font-weight: normal;">for scripts and tools, sent as <code>Authorization: Bearer &lt;token&gt;</code></span></h2>
+  {% if new_token %}<div class="flash ok"><b>Token '{{ new_token.name }}' ({{ new_token.scope }}) made. Copy it now: it isn't shown again.</b>
+    <pre style="user-select: all; overflow-wrap: anywhere; white-space: pre-wrap;">{{ new_token.token }}</pre></div>{% endif %}
+  <p class="muted"><b>full</b> = everything you can do on these pages (settings, bounce, power cycle). <b>limited</b> =
+    read-only pages and <code>/api/...</code> JSON, plus starting a speed test or saving the modem pages. API callers get
+    one speed test per WAN every 5 minutes. Every call is logged with the token's name; only a hash of each token is
+    kept. From the Docker host: <code>docker exec wan-watchdog python apitokens.py create --name NAME --scope full</code>.</p>
+  {% if api_tokens %}<table><tr><th>Name</th><th>Scope</th><th>Made</th><th>Last used</th><th></th></tr>
+    {% for t in api_tokens %}<tr><td>{{ t.name }}</td><td>{{ t.scope }}</td><td>{{ t.created | when }}</td><td>{{ t.last_used | when }}</td>
+      <td>{% if t.revoked %}<span class="muted">revoked {{ t.revoked | when }}</span>{% else %}
+        <form method="post" action="{{ url_for('api_token_revoke', token_id=t.id) }}" style="display: inline;"
+              onsubmit="return confirm('Revoke token {{ t.name }}? Anything using it stops working.');">
+          <input type="hidden" name="csrf" value="{{ csrf_token() }}"><button>Revoke</button></form>{% endif %}</td></tr>
+    {% endfor %}</table>{% else %}<p class="muted">No tokens yet.</p>{% endif %}
+  <form method="post" action="{{ url_for('api_token_create') }}" style="margin-top: 10px;">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="text" name="name" placeholder="name, e.g. claude" required maxlength="40" spellcheck="false" style="width: 200px;">
+    <select name="scope">{% for sc in api_scopes %}<option value="{{ sc }}">{{ sc }}</option>{% endfor %}</select>
+    <button>Make token</button>
+  </form>
+</div>
 <form method="post">
 <input type="hidden" name="csrf" value="{{ csrf_token() }}">
 <div class="set-cards">

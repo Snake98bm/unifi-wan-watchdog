@@ -14,10 +14,11 @@ import time
 from datetime import datetime, timedelta
 from functools import wraps
 
-from flask import (Flask, abort, flash, jsonify, redirect, render_template, request, send_from_directory,
+from flask import (Flask, abort, flash, g, jsonify, redirect, render_template, request, send_from_directory,
                    session, url_for)
 from waitress import serve
 
+import apitokens
 import config
 import icon
 import pages as modem_pages
@@ -152,6 +153,11 @@ monitor = Monitor(cfg, client, events, settings, capture=capturer, bouncer=bounc
 # Speed tests: run by the probe containers on request, saved with the line's channel widths / sync rates
 speed_store = SpeedStore(os.path.join(DATA, "speed.db"))
 speed = SpeedTester(speed_store, events, settings, monitor, modem=modem, probe_dir=PROBE_DIR)
+# API tokens (Authorization: Bearer ...): made on the Settings page or with `python apitokens.py create`
+api_tokens = apitokens.ApiTokens(os.path.join(DATA, "api_tokens.json"))
+api_limits = apitokens.RateLimit()
+API_SPEED_EVERY = 300        # an API client may start one speed test per WAN every 5 minutes
+API_CAPTURE_EVERY = 60       # and save one set of modem pages per WAN a minute
 
 
 def apply_settings():
@@ -169,6 +175,7 @@ app.config.update(SECRET_KEY=secret_key(), SESSION_COOKIE_HTTPONLY=True, SESSION
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 failed_logins = {}  # ip -> [timestamps]
+failed_tokens = {}  # ip -> [timestamps] of bad API tokens
 
 
 @app.template_filter("when")
@@ -185,13 +192,58 @@ def fmt_dur(seconds):
     return f"{h}h {m}m" if h else (f"{m}m {s}s" if m else f"{s}s")
 
 
+def bearer_token():
+    """The token from `Authorization: Bearer <token>`; '' if that header is there but isn't a bearer token;
+    None if there's no Authorization header."""
+    h = request.headers.get("Authorization")
+    if h is None:
+        return None
+    parts = h.split(None, 1)
+    return parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
+
+
+def api_auth():
+    """Check the request's API token. -> None if it may go ahead (g.api_token set), else an error response.
+    The session cookie is ignored on these requests, so a token request never needs (or gets) the CSRF check."""
+    ip = request.remote_addr or "?"
+    now = time.time()
+    recent = [t for t in failed_tokens.get(ip, []) if now - t < 900]
+    failed_tokens[ip] = recent
+    if len(recent) >= 10:
+        return jsonify(error="too many bad tokens - wait 15 minutes"), 429
+    rec = api_tokens.verify(bearer_token())
+    if not rec:
+        recent.append(now)
+        if len(recent) in (1, 10):              # the token itself is never logged
+            events.add("warn", None, f"API call with a bad or revoked token from {ip} ({request.method} {request.path})")
+        return jsonify(error="bad or revoked API token"), 401
+    if not apitokens.allowed(rec["scope"], request.endpoint):
+        events.add("warn", None, f"API token '{rec['name']}' ({rec['scope']}) refused: {request.method} {request.path}")
+        return jsonify(error=f"this token's scope ({rec['scope']}) doesn't allow {request.path}"), 403
+    g.api_token = rec
+    line = f"API token '{rec['name']}' from {ip}: {request.method} {request.full_path.rstrip('?')}"
+    if request.method == "GET":
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [api] {line}", flush=True)   # container log only
+    else:
+        events.add("info", None, line)                                            # changes go in the event log too
+    return None
+
+
 def login_required(view):
     @wraps(view)
     def wrapper(*args, **kwargs):
-        if not session.get("auth"):
+        if bearer_token() is not None:          # API call: the token decides, the session cookie is ignored
+            err = api_auth()
+            if err:
+                return err
+        elif not session.get("auth"):
             return redirect(url_for("login", next=request.path))
         return view(*args, **kwargs)
     return wrapper
+
+
+def is_api():
+    return getattr(g, "api_token", None) is not None
 
 
 def csrf_token():
@@ -207,6 +259,8 @@ app.jinja_env.globals["version"] = VERSION
 @app.before_request
 def check_csrf():
     if request.method == "POST" and request.endpoint != "login":
+        if bearer_token() is not None:          # token requests ignore the session, so CSRF can't apply
+            return
         sent, expected = request.form.get("csrf", ""), session.get("csrf", "")
         if not expected or not hmac.compare_digest(sent, expected):
             abort(400, "bad CSRF token - reload the page")
@@ -467,12 +521,18 @@ def all_settings():
             return redirect(url_for("all_settings"))
         values = {**settings.data, **form}
         flash("Not saved: " + "; ".join(errors), "error")
+    return settings_page(values)
+
+
+def settings_page(values=None, new_token=None):
+    values = settings.data if values is None else values
     return render_template("settings.html", s=monitor.snapshot(), values=values, fields=config.FIELDS,
                            groups=config.GROUPS, schedules=config.SCHEDULES,
                            wan_names={k: settings.data[f"{k}_label"] for k in config.WAN_KEYS},
                            defaults={k: f[3] for k, f in config.FIELDS.items()},
                            codes={k: bool(v) or k in capture_auth() for k, v in capture_codes().items()},
-                           pubkey=public_key(),
+                           pubkey=public_key(), api_tokens=api_tokens.list(), new_token=new_token,
+                           api_scopes=apitokens.SCOPES,
                            addresses={"UNIFI_URL": UNIFI_URL,
                                       "ATT_GATEWAY": config.expand("{ATT_GATEWAY}"),
                                       "QUECTEL_GATEWAY": config.expand("{QUECTEL_GATEWAY}")})
@@ -587,8 +647,18 @@ def bounce_forget_host_key():
 def capture_now(key):
     w = next((w for w in monitor.wans if w.key == key), None)
     if not w or not capturer.has(key):
+        if is_api():
+            return jsonify(ok=False, error="no modem pages are configured for that WAN"), 404
         flash("No modem pages are configured for that WAN", "error")
         return redirect(url_for("dashboard"))
+    if is_api():
+        wait = api_limits.check(f"capture:{key}", API_CAPTURE_EVERY)
+        if wait:
+            return jsonify(ok=False, error=f"pages for {key} were saved less than a minute ago", retry_after=wait), 429
+        name = monitor.save_pages(w, f"on request from API token '{g.api_token['name']}'")
+        if not name:
+            return jsonify(ok=False, error="nothing could be saved - see the log"), 502
+        return jsonify(ok=True, name=name, pages=[k for k, _ in capturer.pages(name) or []])
     name = monitor.save_pages(w, "on request from the web page")
     flash(f"Saved as {name}" if name else "Nothing could be saved - see the log", "ok" if name else "error")
     if not name:
@@ -718,10 +788,114 @@ def speed_page():
 @app.post("/speed/run")
 @login_required
 def speed_run():
-    only = request.form.get("wan") or None
+    only = request.form.get("wan") or (request.get_json(silent=True) or {}).get("wan") or None
+    if is_api():
+        keys = [k for k, _ in speed.targets() if only is None or k == only]
+        if not keys:
+            return jsonify(ok=False, error="nothing to test (unknown WAN, or it's turned off)"), 400
+        waits = {k: api_limits.check(f"speed:{k}", API_SPEED_EVERY) for k in keys}
+        if any(waits.values()):
+            for k, w in waits.items():          # give back the slots of the WANs that weren't refused
+                if not w:
+                    api_limits.release(f"speed:{k}")
+            return jsonify(ok=False, error="one API speed test per WAN every 5 minutes",
+                           retry_after=max(waits.values())), 429
+        ok, msg = speed.start(f"on request from API token '{g.api_token['name']}'", only=only)
+        if not ok:
+            for k in keys:
+                api_limits.release(f"speed:{k}")
+        return jsonify(ok=ok, message=msg, wans=keys), (202 if ok else 409)
     ok, msg = speed.start("on request from the web page", only=only)
     flash(msg, "ok" if ok else "error")
     return redirect(url_for("speed_page"))
+
+
+@app.get("/api/speed")
+@login_required
+def api_speed():
+    """Speed-test history (newest first) and the run in progress. ?days=&wan="""
+    try:
+        days = max(1, min(int(request.args.get("days") or 30), speed_store.keep_days))
+    except ValueError:
+        days = 30
+    return jsonify(running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
+                   results=speed_store.recent(time.time() - days * 86400, wan=request.args.get("wan") or None))
+
+
+@app.get("/api/captures")
+@login_required
+def api_captures():
+    """Saved modem page sets, newest first. ?wan=&date=YYYY-MM-DD&limit="""
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 50), 2000))
+    except ValueError:
+        limit = 50
+    day = (request.args.get("date") or "").replace("-", "") or None
+    names = capturer.list(request.args.get("wan") or None, day)[:limit]
+    return jsonify([{"name": n, "reason": capturer.meta(n).get("reason", "")} for n in names])
+
+
+@app.get("/api/captures/<name>")
+@login_required
+def api_capture(name):
+    """One saved page set as text: {page: text}."""
+    files = capturer.files(name)
+    if files is None:
+        abort(404)
+    return jsonify(name=name, meta=capturer.meta(name), pages=dict(files))
+
+
+@app.get("/api/events")
+@login_required
+def api_events():
+    """The event log, newest first. ?limit=&wan=&level="""
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 100), 1000))
+    except ValueError:
+        limit = 100
+    return jsonify(events.recent(limit, request.args.get("wan") or None, request.args.get("level") or None))
+
+
+@app.get("/api/whoami")
+@login_required
+def api_whoami():
+    """Which token this request is using (None on the web session)."""
+    t = getattr(g, "api_token", None)
+    return jsonify(token={k: t[k] for k in ("id", "name", "scope")} if t else None, version=VERSION)
+
+
+def _form_or_json(key):
+    return request.form.get(key) or (request.get_json(silent=True) or {}).get(key)
+
+
+@app.post("/settings/api-tokens")
+@login_required
+def api_token_create():
+    """Make a token. It's shown once, on the page (or JSON) that comes back; only its hash is kept."""
+    try:
+        token, rec = api_tokens.create(_form_or_json("name"), _form_or_json("scope") or "full")
+    except ValueError as e:
+        if is_api():
+            return jsonify(ok=False, error=str(e)), 400
+        flash(f"Token not made: {e}", "error")
+        return redirect(url_for("all_settings") + "#api-tokens")
+    who = f"API token '{g.api_token['name']}'" if is_api() else "the web page"
+    events.add("info", None, f"API token '{rec['name']}' ({rec['scope']}) made from {who}")
+    if is_api():
+        return jsonify(ok=True, token=token, **rec), 201
+    return settings_page(new_token={"token": token, **rec})
+
+
+@app.post("/settings/api-tokens/<token_id>/revoke")
+@login_required
+def api_token_revoke(token_id):
+    rec = api_tokens.revoke(token_id)
+    if rec:
+        events.add("info", None, f"API token '{rec['name']}' revoked")
+    if is_api():
+        return jsonify(ok=bool(rec)), (200 if rec else 404)
+    flash(f"Token '{rec['name']}' revoked" if rec else "No active token with that id", "ok" if rec else "error")
+    return redirect(url_for("all_settings") + "#api-tokens")
 
 
 @app.get("/captures/<name>/text")

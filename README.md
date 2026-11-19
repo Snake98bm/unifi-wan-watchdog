@@ -119,13 +119,39 @@ why the line went down.
    ```
    Then turn on "Read the modem's own sensors over SSH" (Settings, Modem). Undo with `sh -s remove`.
 
+## API
+
+Scripts and tools can use the watchdog with an **API token** instead of the admin password, sent as
+`Authorization: Bearer <token>`. Make one on the Settings page (API tokens), or from the Docker host:
+
+```sh
+docker exec wan-watchdog python apitokens.py create --name mytool --scope full   # prints the token once
+docker exec wan-watchdog python apitokens.py list
+docker exec wan-watchdog python apitokens.py revoke <id>
+```
+
+- **full** tokens can call every page and action the admin can (POSTs need no CSRF field with a token).
+  **limited** tokens get the read-only pages and JSON, plus starting a speed test or saving the modem pages.
+- Only a SHA-256 hash of each token is stored (`/data/api_tokens.json`); the token is shown once and never logged.
+  Every call is logged with the token's name (changes in the event log, reads in the container log). Ten bad
+  tokens from one address lock it out for 15 minutes.
+- API callers get one speed test per WAN every 5 minutes and one modem-page save per WAN a minute.
+- JSON endpoints: `GET /api/status`, `/api/speed?days=&wan=`, `/api/captures?wan=&date=&limit=`,
+  `/api/captures/<name>`, `/api/events?limit=&wan=&level=`, `/api/whoami`, `/api/modem/<wan>/signal|series|stamp`;
+  `POST /speed/run` (`{"wan": "wan1"}` or nothing for all), `POST /capture/<wan>`.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://<watchdog>:8080/api/status
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"wan":"wan1"}' http://<watchdog>:8080/speed/run
+```
+
 ## Tests
 
 ```sh
 docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:1 tests/test_monitor.py
 ```
 (also `test_modem`, `test_probe`, `test_speedtest`, `test_vpn`, `test_config`, `test_capture`, `test_pages`, `test_atparse`,
-`test_dsl`, `test_unifi`, `test_bounce`, `test_main`).
+`test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`).
 
 ## Notes
 
