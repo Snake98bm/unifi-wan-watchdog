@@ -8,7 +8,9 @@ While the download runs, the watchdog notes the line: for the QManager (cellular
 network type, carriers with their channel widths ("B66: 20 MHz + N77: 100 MHz"), total MHz, signal, temperature
 (carriers are often only added under load, hence during the download); for the AT&T box the latest DSL sync
 rates from the saved Broadband Status page. Results go to /data/speed.db (kept SPEED_KEEP_DAYS) so speeds can be
-compared with channel width / sync rate over time.
+compared with channel width / sync rate over time. Each row also keeps the cellular provider QManager reports
+(carrier, e.g. "T-Mobile", and SIM slot), so tests on different SIMs can be told apart; it stays empty for WANs
+without the modem and for rows saved before v3.10.
 """
 import json
 import os
@@ -23,7 +25,9 @@ SPEED_KEEP_DAYS = 365
 TIMES_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 START_TIMEOUT = 90          # the probe looks for a request every 2 s, but may be mid-round
 COLUMNS = ("ts", "wan", "label", "trigger", "state", "down_mbps", "up_mbps", "idle_ms", "down_ms", "up_ms",
-           "data_mb", "colo", "exit_ip", "error", "link")
+           "data_mb", "colo", "exit_ip", "error", "link", "carrier", "sim_slot")
+ADDED_COLUMNS = (("carrier", "TEXT"), ("sim_slot", "TEXT"))      # v3.10: added to older databases at startup
+PROVIDER_MAX_AGE = 1800     # a cached QManager status older than this is read again for the provider
 
 
 def parse_times(text):
@@ -50,6 +54,17 @@ def cell_link(data):
     return {"kind": "cell", "type": net.get("type"), "carriers": net.get("bandwidth_details"),
             "total_mhz": m.get("bandwidth_mhz"), "count": m.get("carriers"), "lte_rsrp": m.get("lte_rsrp"),
             "nr_rsrp": m.get("nr_rsrp"), "nr_sinr": m.get("nr_sinr"), "temp": m.get("temp")}
+
+
+def provider_of(data):
+    """(carrier, sim_slot) from QManager's fetch_data.sh JSON, e.g. ("T-Mobile", "2"); None for what's missing."""
+    net = data.get("network") if isinstance(data, dict) and isinstance(data.get("network"), dict) else {}
+    vals = []
+    for k in ("carrier", "sim_slot"):
+        v = net.get(k)
+        v = str(v).strip() if v is not None and not isinstance(v, (dict, list)) else ""
+        vals.append(v[:40] or None)
+    return tuple(vals)
 
 
 def dsl_link(dsl, now):
@@ -86,7 +101,11 @@ class SpeedStore:
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS speedtests (ts REAL, wan TEXT, label TEXT, trigger TEXT, "
                        "state TEXT, down_mbps REAL, up_mbps REAL, idle_ms REAL, down_ms REAL, up_ms REAL, "
-                       "data_mb REAL, colo TEXT, exit_ip TEXT, error TEXT, link TEXT)")
+                       "data_mb REAL, colo TEXT, exit_ip TEXT, error TEXT, link TEXT, carrier TEXT, sim_slot TEXT)")
+            have = {r[1] for r in db.execute("PRAGMA table_info(speedtests)")}
+            for name, kind in ADDED_COLUMNS:
+                if name not in have:
+                    db.execute(f"ALTER TABLE speedtests ADD COLUMN {name} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS speedtests_ts ON speedtests (ts)")
             db.execute("DELETE FROM speedtests WHERE ts < ?", (time.time() - keep_days * 86400,))
 
@@ -95,12 +114,13 @@ class SpeedStore:
 
     def add(self, row):
         vals = [row.get(c) for c in COLUMNS]
-        vals[-1] = json.dumps(row["link"]) if row.get("link") else None
+        vals[COLUMNS.index("link")] = json.dumps(row["link"]) if row.get("link") else None
         with self.lock, self._db() as db:
-            db.execute(f"INSERT INTO speedtests VALUES ({', '.join('?' * len(COLUMNS))})", vals)
+            db.execute(f"INSERT INTO speedtests ({', '.join(COLUMNS)}) VALUES ({', '.join('?' * len(COLUMNS))})",
+                       vals)
 
     def recent(self, since, wan=None, limit=1000):
-        sql, args = "SELECT * FROM speedtests WHERE ts >= ?", [since]
+        sql, args = f"SELECT {', '.join(COLUMNS)} FROM speedtests WHERE ts >= ?", [since]
         if wan:
             sql += " AND wan = ?"
             args.append(wan)
@@ -117,14 +137,15 @@ class SpeedStore:
 
 
 def by_setup(rows):
-    """Finished cellular tests grouped by carrier setup (bands + channel widths), most tests first:
-    [{"wan", "label", "carriers", "total_mhz", "tests", "down", "up", "best_down", "per_mhz"}]."""
+    """Finished cellular tests grouped by provider and carrier setup (bands + channel widths), most tests first:
+    [{"wan", "label", "carrier", "carriers", "total_mhz", "tests", "down", "up", "best_down", "per_mhz"}]."""
     groups = {}
     for r in rows:
         link = r.get("link") or {}
         if r["state"] != "done" or link.get("kind") != "cell" or not link.get("carriers"):
             continue
-        g = groups.setdefault((r["wan"], link["carriers"]), {"wan": r["wan"], "label": r["label"],
+        g = groups.setdefault((r["wan"], r.get("carrier") or "", link["carriers"]),
+                              {"wan": r["wan"], "label": r["label"], "carrier": r.get("carrier"),
                                                               "carriers": link["carriers"],
                                                               "total_mhz": link.get("total_mhz"), "d": [], "u": []})
         if r["down_mbps"] is not None:
@@ -219,6 +240,8 @@ class SpeedTester:
                     row = self.run_one(key, label, trigger)
                 except Exception as e:             # one WAN's failure doesn't stop the others
                     row = self._row(key, label, trigger, "failed", error=f"{e.__class__.__name__}: {e}"[:200])
+                if not row.get("carrier"):         # every row, whatever happened to the test
+                    row["carrier"], row["sim_slot"] = self._provider(key)
                 self.store.add(row)
                 self._log(row)
         finally:
@@ -275,6 +298,21 @@ class SpeedTester:
         except Exception:
             return None
         return None
+
+    def _provider(self, key):
+        """(carrier, sim_slot) for a QManager WAN: from its latest status (normally just read during the
+        download, else the background sampler's), read again when older than PROVIDER_MAX_AGE. (None, None) for
+        other WANs or on any error - noting the provider never fails a test."""
+        try:
+            if not self.modem or key not in self.modem.qm_wans():
+                return None, None
+            st = self.modem.status.get(key) or {}
+            if not st.get("data") or self.clock() - st.get("ts", 0) > PROVIDER_MAX_AGE:
+                self.modem.sample(key)
+                st = self.modem.status.get(key) or {}
+            return provider_of(st.get("data")) if st.get("data") else (None, None)
+        except Exception:
+            return None, None
 
     def run_one(self, key, label, trigger):
         why = self._skip_reason(key)

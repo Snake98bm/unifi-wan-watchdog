@@ -69,6 +69,7 @@ why the line went down.
   upload over 6 connections (the first 2 s left out), with ping under load. While the download runs the watchdog
   notes the line: for the QManager modem the network type, the carriers with their **channel widths** (e.g.
   `B66: 20 MHz + N77: 100 MHz`), total MHz, signal and temperature; for the AT&T box the latest DSL sync rates.
+  Cellular rows also keep the **provider** (QManager's carrier, e.g. T-Mobile, and SIM slot), shown on the page.
   The **Speed tests** page lists every result (Mbps per MHz, or % of DSL sync) and averages them **per carrier
   setup**, so speed can be matched to channel width. Results are kept a year in `speed.db`. A WAN that is down,
   being reset, or whose probe isn't answering is skipped (and listed as skipped); the probe's normal results during
