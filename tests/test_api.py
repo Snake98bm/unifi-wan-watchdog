@@ -108,6 +108,49 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("bad or revoked token", logged)
         self.assertNotIn("wwt_nope", logged)                 # the token is never logged
 
+    def test_settings_api(self):
+        token, _ = main.api_tokens.create("settings-test", "full")
+        h = self.hdr(token)
+        before = dict(main.settings.data)
+        r = self.c.get("/api/settings", headers=h)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["settings"]["wan1_label"], before["wan1_label"])
+        r = self.c.patch("/api/settings", headers=h, json={"wan1_label": "  Cell 5G  "})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(r.get_json()["changed"], {"wan1_label": {"old": before["wan1_label"], "new": "Cell 5G"}})
+        after = dict(main.settings.data)
+        self.assertEqual(after.pop("wan1_label"), "Cell 5G")
+        before.pop("wan1_label")
+        self.assertEqual(after, before)                            # nothing else changed (bools not reset)
+        with open(main.settings.path) as f:
+            self.assertEqual(json.load(f)["wan1_label"], "Cell 5G")
+        self.assertTrue(any("Settings changed from API token 'settings-test'" in e["message"]
+                            for e in main.events.recent(20)))
+        self.assertEqual(self.c.patch("/api/settings", headers=h, json={"wan1_label": "Cell 5G"}).get_json()["changed"],
+                         {})                                         # same value again: nothing to change
+
+    def test_settings_api_rejects(self):
+        token, _ = main.api_tokens.create("settings-reject", "full")
+        h = self.hdr(token)
+        before = dict(main.settings.data)
+        for body, code in (({"no_such_key": 1}, 400), ({"wan1_label": "x", "bogus": 2}, 400),
+                           ({"wan1_label": ""}, 400), ({"speedtest_seconds": "lots"}, 400), ({}, 400),
+                           (["wan1_label"], 400)):
+            r = self.c.patch("/api/settings", headers=h, json=body)
+            self.assertEqual(r.status_code, code, body)
+            self.assertFalse(r.get_json()["ok"])
+        self.assertEqual(dict(main.settings.data), before)       # nothing saved
+        limited, _ = main.api_tokens.create("settings-limited", "limited")
+        self.assertEqual(self.c.get("/api/settings", headers=self.hdr(limited)).status_code, 200)
+        self.assertEqual(self.c.patch("/api/settings", headers=self.hdr(limited),
+                                      json={"wan1_label": "x"}).status_code, 403)
+        anon = main.app.test_client()
+        self.assertEqual(anon.patch("/api/settings", json={"wan1_label": "x"}).status_code, 302)   # to login
+        with anon.session_transaction() as sess:                  # a logged-in browser session can't PATCH
+            sess["auth"] = True
+        self.assertEqual(anon.patch("/api/settings", json={"wan1_label": "x"}).status_code, 403)
+        self.assertEqual(dict(main.settings.data), before)
+
     def test_bad_token_lockout(self):
         for _ in range(10):
             self.c.get("/api/status", headers=self.hdr("wwt_wrong"))

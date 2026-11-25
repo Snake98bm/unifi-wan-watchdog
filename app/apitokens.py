@@ -28,7 +28,7 @@ PREFIX = "wwt_"
 NAME_RE = re.compile(r"^[A-Za-z0-9 ._@-]{1,40}$")
 # Flask endpoint names a "limited" token may call: GETs that only read, plus the two safe triggers.
 LIMITED_ENDPOINTS = {
-    "dashboard", "modem_page", "api_modem_signal", "api_modem_stamp", "api_modem_series", "api_status",
+    "api_settings_get", "dashboard", "modem_page", "api_modem_signal", "api_modem_stamp", "api_modem_series", "api_status",
     "api_last_check", "log", "captures", "captures_combined", "capture_text", "internet", "speed_page",
     "api_speed", "api_captures", "api_capture", "api_events", "api_whoami",
     "speed_run", "capture_now",

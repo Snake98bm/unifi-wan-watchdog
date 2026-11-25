@@ -434,6 +434,35 @@ def api_status():
     return jsonify(monitor.snapshot())
 
 
+@app.get("/api/settings")
+@login_required
+def api_settings_get():
+    """All settings (secrets aren't settings: they come from the environment) with their label and type."""
+    return jsonify(settings={k: settings.data.get(k) for k in config.FIELDS},
+                   fields={k: {"group": f[0], "label": f[1], "kind": f[2]} for k, f in config.FIELDS.items()})
+
+
+@app.route("/api/settings", methods=["PATCH"])
+@login_required
+def api_settings_patch():
+    """Change only the settings named in the JSON body, e.g. {"wan1_label": "Verizon"}: each is checked the same
+    way as on the Settings page, the rest stay as they are. API tokens (full scope) only - the session has no CSRF
+    check for PATCH. Returns {"ok", "changed": {key: {"old", "new"}}}; 400 for unknown keys or bad values."""
+    if bearer_token() is None:
+        return jsonify(ok=False, error="PATCH /api/settings needs an API token"), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not body:
+        return jsonify(ok=False, error="send a JSON object of the settings to change"), 400
+    unknown = sorted(k for k in body if k not in config.FIELDS)
+    if unknown:
+        return jsonify(ok=False, error="unknown setting(s): " + ", ".join(unknown)), 400
+    changes = {}
+    errors = save_settings(body, partial=True, source=f"API token '{g.api_token['name']}'", changes=changes)
+    if errors:
+        return jsonify(ok=False, error="; ".join(errors)), 400
+    return jsonify(ok=True, changed=changes)
+
+
 @app.get("/api/last-check")
 @login_required
 def api_last_check():
@@ -449,12 +478,16 @@ def cycle(key):
     return redirect(url_for("dashboard"))
 
 
-def save_settings(form, partial):
+def save_settings(form, partial, source="the web page", changes=None):
+    """Validate and save. Returns the errors (nothing is saved if there are any). changes, when a dict, gets
+    {key: {"old", "new"}} for what actually changed."""
     new, errors = config.validate(form, partial=partial)
     if errors:
         return errors
     old = dict(settings.data)
     changed = {k: v for k, v in new.items() if old.get(k) != v}
+    if changes is not None:
+        changes.update({k: {"old": old.get(k), "new": v} for k, v in changed.items()})
     if changed:
         settings.set(**changed)
         apply_settings()
@@ -465,7 +498,7 @@ def save_settings(form, partial):
                 parts.append(f"{label} changed")
             else:
                 parts.append(f"{label}: {old.get(k)} -> {v}")
-        events.add("info", None, "Settings changed from the web page: " + "; ".join(parts))
+        events.add("info", None, f"Settings changed from {source}: " + "; ".join(parts))
     return []
 
 
