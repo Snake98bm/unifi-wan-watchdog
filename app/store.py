@@ -117,3 +117,49 @@ class Settings:
             with open(tmp, "w") as f:
                 json.dump(self.data, f)
             os.replace(tmp, self.path)
+
+
+WAN_KEY_EXTRA = ("vpn",)
+
+
+def wan_label_map(speed_db, current):
+    """{name: wan id} for every name a WAN has had: today's names ({wan: label}) plus the names saved with past speed
+    tests. A name used by two WANs is left out (it can't be mapped safely)."""
+    pairs = {(v, k) for k, v in current.items() if v}
+    if speed_db and os.path.exists(speed_db):
+        with sqlite3.connect(speed_db, timeout=10) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='speedtests'").fetchone():
+                pairs |= {(label, key) for label, key in
+                          db.execute("SELECT DISTINCT label, wan FROM speedtests WHERE label IS NOT NULL")
+                          if key in current}
+    out, bad = {}, set()
+    for label, key in pairs:
+        if label in out and out[label] != key:
+            bad.add(label)
+        out[label] = key
+    return {k: v for k, v in out.items() if k not in bad}
+
+
+def migrate_wan_keys(paths, wan_keys, labels):
+    """v3.12: rows whose `wan` column holds a WAN's name (e.g. "T-Mobile") instead of its id get the id, in every
+    table of these databases that has a `wan` column. Only names in `labels` ({name: id}) are touched; ids, "vpn"
+    and NULL are left alone. No schema change; running it again does nothing. Returns {"file.db/table": rows}."""
+    keys = set(wan_keys) | set(WAN_KEY_EXTRA)
+    labels = {k: v for k, v in labels.items() if k not in keys and v in wan_keys}
+    moved = {}
+    if not labels:
+        return moved
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with sqlite3.connect(path, timeout=10) as db:
+            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for t in tables:
+                if "wan" not in [c[1] for c in db.execute(f'PRAGMA table_info("{t}")')]:
+                    continue
+                for label, key in labels.items():
+                    n = db.execute(f'UPDATE "{t}" SET wan = ? WHERE wan = ?', (key, label)).rowcount
+                    if n:
+                        name = f"{os.path.basename(path)}/{t}"
+                        moved[name] = moved.get(name, 0) + n
+    return moved

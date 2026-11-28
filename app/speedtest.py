@@ -136,16 +136,19 @@ class SpeedStore:
         return rows
 
 
-def by_setup(rows):
+def by_setup(rows, labels=None):
     """Finished cellular tests grouped by provider and carrier setup (bands + channel widths), most tests first:
-    [{"wan", "label", "carrier", "carriers", "total_mhz", "tests", "down", "up", "best_down", "per_mhz"}]."""
+    [{"wan", "label", "carrier", "carriers", "total_mhz", "tests", "down", "up", "best_down", "per_mhz"}].
+    Groups are keyed by the WAN id; labels ({wan: current name}) names them by today's name, not the name
+    saved with their first row (WAN 1 is renamed when its SIM switches provider)."""
+    labels = labels or {}
     groups = {}
     for r in rows:
         link = r.get("link") or {}
         if r["state"] != "done" or link.get("kind") != "cell" or not link.get("carriers"):
             continue
         g = groups.setdefault((r["wan"], r.get("carrier") or "", link["carriers"]),
-                              {"wan": r["wan"], "label": r["label"], "carrier": r.get("carrier"),
+                              {"wan": r["wan"], "label": labels.get(r["wan"]) or r["label"], "carrier": r.get("carrier"),
                                                               "carriers": link["carriers"],
                                                               "total_mhz": link.get("total_mhz"), "d": [], "u": []})
         if r["down_mbps"] is not None:

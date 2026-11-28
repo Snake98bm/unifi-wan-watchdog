@@ -24,7 +24,11 @@ why the line went down.
   new exit IP; the sites are checked again right after. It waits while a WAN is being reset or the primary WAN
   is unhealthy, has its own cooldown and daily limit, and logs an error (no reconnect) if the probe's traffic
   ever leaves through a WAN directly (broken kill switch).
-- **Never resets both WANs at once**; if both need it, the WAN you choose goes first.
+- **Never resets both WANs at once on its own**; if both need it, the WAN you choose goes first. The Bounce
+  button (or `POST /bounce/<wan>` with a full API token) is always allowed: it is only refused while that same
+  port is being bounced or power-cycled at that moment, and it counts as the latest reset, so the automation
+  waits after it. Everything is keyed by the WAN id (wan1 / wan2), so renaming a WAN (e.g. WAN 1 when its SIM
+  switches from Verizon to T-Mobile) keeps its counters and history and never makes it "another WAN".
 - **Safety checks before every reset:** the port must belong to that WAN in UniFi, match the WAN's interface,
   and the modem on it must match the fingerprint learned while it was healthy (PoE class and MAC vendor), so
   swapped cables are caught instead of power-cycling the wrong device.

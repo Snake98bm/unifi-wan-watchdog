@@ -185,6 +185,13 @@ class WebApiTests(unittest.TestCase):
                             ("post", "/cycle/wan1"), ("post", "/settings/api-tokens")):
             self.assertEqual(getattr(self.c, method)(url, headers=h).status_code, 403, url)
 
+    def test_bounce_with_a_token_answers_json(self):
+        token, _ = main.api_tokens.create("bounce-test", "full")
+        r = self.c.post("/bounce/wan1", headers=self.hdr(token))
+        self.assertEqual(r.status_code, 409)                 # no bounce access in the tests: refused, as JSON
+        self.assertFalse(r.get_json()["ok"])
+        self.assertIn("message", r.get_json())
+
     def test_speed_rate_limit(self):
         token, _ = main.api_tokens.create("speed-test", "limited")
         h = self.hdr(token)

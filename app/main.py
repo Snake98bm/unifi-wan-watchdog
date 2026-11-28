@@ -28,7 +28,7 @@ from capture import Capturer, schedule_slot
 from modem import SSH_SENSORS, ModemSensors, ModemStore, ModemWatch
 from monitor import Monitor
 from speedtest import SpeedStore, SpeedTester, by_setup, link_text
-from store import Events, Probes, Settings
+from store import migrate_wan_keys, wan_label_map, Events, Probes, Settings
 from unifi import UniFi, UniFiError
 from version import VERSION
 
@@ -152,6 +152,16 @@ monitor = Monitor(cfg, client, events, settings, capture=capturer, bouncer=bounc
                   probe_history=probe_history, modem=modem)
 # Speed tests: run by the probe containers on request, saved with the line's channel widths / sync rates
 speed_store = SpeedStore(os.path.join(DATA, "speed.db"))
+# v3.12: history is keyed by the WAN id; map any rows saved under a WAN's name back to its id (normally none)
+try:
+    _moved = migrate_wan_keys([os.path.join(DATA, n) for n in ("events.db", "probes.db", "modem.db", "speed.db")],
+                              config.WAN_KEYS, wan_label_map(os.path.join(DATA, "speed.db"),
+                                                             {k: settings.data.get(f"{k}_label") for k in config.WAN_KEYS}))
+    if _moved:
+        events.add("info", None, "History saved under a WAN's name moved to its WAN id: " +
+                   ", ".join(f"{t} {n}" for t, n in _moved.items()))
+except Exception as _e:   # never block startup over this
+    events.add("error", None, f"Mapping name-keyed history to WAN ids failed: {_e}")
 speed = SpeedTester(speed_store, events, settings, monitor, modem=modem, probe_dir=PROBE_DIR)
 # API tokens (Authorization: Bearer ...): made on the Settings page or with `python apitokens.py create`
 api_tokens = apitokens.ApiTokens(os.path.join(DATA, "api_tokens.json"))
@@ -638,6 +648,11 @@ def relearn(key):
 @app.post("/bounce/<key>")
 @login_required
 def bounce(key):
+    """Manual bounce (always allowed, see Monitor.manual_bounce). With an API token: JSON {"ok", "message"},
+    409 when refused."""
+    if bearer_token() is not None and getattr(g, "api_token", None):
+        ok, msg = monitor.manual_bounce(key, f"requested over the API (token '{g.api_token['name']}')")
+        return jsonify(ok=ok, message=msg), (200 if ok else 409)
     ok, msg = monitor.manual_bounce(key)
     flash(msg, "ok" if ok else "error")
     return redirect(url_for("dashboard"))
@@ -813,7 +828,7 @@ def speed_page():
         link = r.get("link") or {}
         r["per_mhz"] = round(r["down_mbps"] / link["total_mhz"], 2)             if r["down_mbps"] and link.get("kind") == "cell" and link.get("total_mhz") else None
         r["of_sync"] = round(100 * r["down_mbps"] * 1000 / link["sync_down"])             if r["down_mbps"] and link.get("kind") == "dsl" and link.get("sync_down") else None
-    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows), days=days,
+    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, {w.key: w.label for w in monitor.wans}), days=days,
                            running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
                            targets=speed.targets())
 

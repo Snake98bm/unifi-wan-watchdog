@@ -29,6 +29,10 @@ Rules
   buttons on the web page always really act (they still follow the one-WAN-at-a-time rule).
 - The Bounce button only bounces: the PoE power cycle is the automation's backup step, never a
   follow-up to a manual bounce.
+- A manual bounce (button or API) is always allowed: it skips the one-WAN-at-a-time slot. It is only refused
+  while the very same port is being bounced or power-cycled at that moment. It still counts as the latest
+  reset, so the automation waits after it as usual. The slot, cooldowns, daily counters and history are keyed
+  by the WAN id (wan1 / wan2), never its name: renaming WAN 1 when its SIM switches provider changes nothing.
 
 VPN (optional, see Vpn below): a probe on a VLAN that the gateway routes through a UniFi OpenVPN client only.
 - No reply VPN_DOWN_MINUTES long, or a ban-check site showing Cloudflare's "banned your IP address" page ->
@@ -102,6 +106,7 @@ class Wan:
         self.bounced_at = None     # bounce already tried for the current problem
         self.last_cycle = None
         self.last_bounce = None
+        self.bouncing = False      # a bounce of this port is running right now (refuses a second one at once)
         self.cycle_day = None
         self.cycles_today = 0
         self.dry = {"last_cycle": None, "day": None, "cycles": 0}   # dry-run cycles, kept apart from real ones
@@ -859,6 +864,9 @@ class Monitor(threading.Thread):
             if not self._enabled(w.key):
                 w.note = "not managed (disabled on the Settings page)"
                 continue
+            if w.bouncing:
+                w.note = "manual port bounce running"
+                continue
             step, why = self._next_step(w, now)
             w.note = f"needs a {'port bounce' if step == 'bounce' else 'power cycle'}: {why}" if step else why
             if step and w.problems:
@@ -872,11 +880,16 @@ class Monitor(threading.Thread):
         if not due:
             self._waiting_logged = None
             return None
-        if self.busy:
-            busy = self._wan(self.busy["wan"])
-            key = tuple(w.key for w, _, _ in due)
-            if self._waiting_logged != key:
-                names = ", ".join(w.label for w, _, _ in due)
+        running = next((o for o in self.wans if o.bouncing), None)     # a manual bounce without the slot
+        if self.busy or running:
+            busy = self._wan(self.busy["wan"]) if self.busy else running
+            others = [w for w, _, _ in due if not self._same_port(w, busy)]
+            for w, _, _ in due:
+                if self._same_port(w, busy):
+                    w.note = f"waiting for its own {self.busy['what'] if self.busy else 'bounce'} to finish"
+            key = tuple(w.key for w in others)
+            if others and self._waiting_logged != key:
+                names = ", ".join(w.label for w in others)
                 self.events.add("info", None, f"{names} waiting: only one WAN at a time and {busy.label} is still recovering")
                 self._waiting_logged = key
             return None
@@ -1094,13 +1107,18 @@ class Monitor(threading.Thread):
                                                 + ("" if manual else "; going to the PoE power cycle instead"))
                 if not manual:
                     w.bounced_at = now - self.cfg["bounce_wait_minutes"] * 60   # skip the wait
-                self.busy = None
+                if self.busy and self.busy["wan"] == w.key:
+                    # give back the window a manual bounce reserved over (another WAN still recovering)
+                    self.busy = self.busy.get("prev") if manual else None
                 return False, f"Bounce {what}: {out}"
             if not dry:
                 self.events.add("action", w.key, f"{who} port bounce of {w.label} - verified on the gateway: {out} - {reason}")
             w.last_bounce = now
-            self.busy = {"wan": w.key, "since": done, "what": "bounce",
-                         "until": done + self.cfg["bounce_wait_minutes"] * 60}
+            if not (self.busy and self.busy.get("pending") and self.busy["wan"] != w.key):
+                # the latest reset holds the automation back (an action still running on another port keeps
+                # the slot and sets its own window when it finishes)
+                self.busy = {"wan": w.key, "since": done, "what": "bounce",
+                             "until": done + self.cfg["bounce_wait_minutes"] * 60}
             return True, "dry run logged" if dry else f"Bounce verified: {out}"
 
     def _cycle(self, w, reason, now, manual):
@@ -1156,6 +1174,11 @@ class Monitor(threading.Thread):
     def _wan(self, key):
         return next(w for w in self.wans if w.key == key)
 
+    @staticmethod
+    def _same_port(a, b):
+        """The same WAN (id) or the same gateway port: never "another WAN", whatever either is called."""
+        return a.key == b.key or a.port == b.port
+
     def _enabled(self, key):
         """A WAN the watchdog manages. Only an explicit False disables it (missing/True = enabled)."""
         return self.settings.get(f"{key}_enabled") is not False
@@ -1175,6 +1198,8 @@ class Monitor(threading.Thread):
             return None, "unknown WAN"
         if self.busy:
             other = self._wan(self.busy["wan"])
+            if self._same_port(other, w):
+                return None, f"{w.label} is still recovering from its {self.busy['what']} - try again when it's done"
             return None, f"{other.label} is still recovering from a {self.busy['what']}; only one WAN at a time"
         if not w.seen:
             return None, f"{w.label} hasn't been read from the gateway yet - try again in a moment"
@@ -1274,26 +1299,53 @@ class Monitor(threading.Thread):
             self._reserve(w, "power cycle", now)
         return self._cycle(w, "requested from the web page", now, manual=True)
 
-    def manual_bounce(self, key):
+    def manual_bounce(self, key, reason="requested from the web page"):
+        """A user's bounce: always allowed, whatever the one-WAN-at-a-time slot holds (v3.12). Refused only when
+        the very same port is being bounced or power-cycled at this moment, or a safety check fails."""
         with self.lock:
-            w, err = self._manual_guard(key)
-            if err:
-                return False, err
+            try:
+                w = self._wan(key)
+            except StopIteration:
+                return False, "unknown WAN"
+            if not w.seen:
+                return False, f"{w.label} hasn't been read from the gateway yet - try again in a moment"
+            if w.problems:
+                return False, "Refused, safety check failed: " + "; ".join(w.problems)
             if not (self.bouncer and self.bounce_access["ok"]):
                 return False, "port-bounce access isn't working - see the status card"
             if not w.ifname:
                 return False, f"{w.label}'s gateway interface isn't known yet"
+            for o in self.wans:
+                if self._same_port(o, w) and o.bouncing:
+                    return False, f"port {w.port} ({w.label}) is already being bounced right now - wait for it"
+            if self.busy and self.busy.get("pending") and self._same_port(self._wan(self.busy["wan"]), w):
+                return False, (f"a {self.busy['what']} of port {w.port} ({w.label}) is running right now - "
+                               f"wait for it")
             now = self.clock()
-            self._reserve(w, "bounce", now)
-        return self._bounce(w, "requested from the web page", now, manual=True)
+            w.bouncing = True
+            if not (self.busy and self.busy.get("pending")):      # nothing running: take the slot as usual
+                prev = self.busy if self.busy and self.busy["wan"] != w.key else None
+                self._reserve(w, "bounce", now)
+                self.busy["prev"] = prev
+            if prev_note := (self.busy and self.busy["wan"] != w.key and self.busy["what"]):
+                self.events.add("info", w.key, f"Manual bounce of {w.label} goes ahead while "
+                                               f"{self._wan(self.busy['wan']).label}'s {prev_note} runs")
+        try:
+            return self._bounce(w, reason, now, manual=True)
+        finally:
+            with self.lock:
+                w.bouncing = False
 
     def snapshot(self):
         with self.lock:
             now = self.clock()
             busy = None
             if self.busy:
-                busy = dict(self.busy, label=self._wan(self.busy["wan"]).label,
-                            left=max(0, int(self.busy["until"] - now)))
+                bw = self._wan(self.busy["wan"])
+                busy = {k: v for k, v in self.busy.items() if k != "prev"}
+                busy.update(label=bw.label, port=bw.port, left=max(0, int(self.busy["until"] - now)),
+                            others=[w.label for w in self.wans
+                                    if self._enabled(w.key) and not self._same_port(w, bw)])
             # pages list the WANs by number (WAN 1, WAN 2); self.wans stays in reset-priority order
             return {"wans": [dict(w.as_dict(now), enabled=self._enabled(w.key))
                              for w in sorted(self.wans, key=lambda w: w.key)], "busy": busy,
