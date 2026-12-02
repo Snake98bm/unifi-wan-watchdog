@@ -7,8 +7,8 @@
 {% if s.last_error %}<div class="banner err">{{ s.last_error }}</div>{% endif %}
 {% if s.settings.dry_run %}<div class="banner">Dry run is ON: the watchdog only logs what it would do on its own. The Bounce and Power-cycle buttons still really act.</div>{% endif %}
 {% if not s.settings.enabled %}<div class="banner">Automation is OFF: the watchdog only watches and logs.</div>{% endif %}
-{% if s.busy and s.busy.pending %}<div class="banner">{{ s.busy.label }}: {{ s.busy.what }} in progress ({{ (s.now - s.busy.since)|dur }}). Other WANs wait (one at a time).</div>
-{% elif s.busy %}<div class="banner">{{ s.busy.label }}: {{ s.busy.what }} {{ (s.now - s.busy.since)|dur }} ago. Other WANs wait up to {{ s.busy.left|dur }} (one at a time).</div>{% endif %}
+{% if s.busy and s.busy.pending %}<div class="banner">{{ s.busy.label }}: {{ s.busy.what }} in progress ({{ (s.now - s.busy.since)|dur }}).{% if s.busy.others %} {{ s.busy.others|join(", ") }} {{ "waits" if s.busy.others|length == 1 else "wait" }} (automatic resets one at a time; the Bounce button still works).{% endif %}</div>
+{% elif s.busy %}<div class="banner">{{ s.busy.label }}: {{ s.busy.what }} {{ (s.now - s.busy.since)|dur }} ago.{% if s.busy.others %} {{ s.busy.others|join(", ") }} {{ "waits" if s.busy.others|length == 1 else "wait" }} up to {{ s.busy.left|dur }} (automatic resets one at a time; the Bounce button still works).{% else %} Recovery window {{ s.busy.left|dur }}.{% endif %}</div>{% endif %}
 
 <div class="stats" style="margin-top: 0;">
   {% for w in s.wans %}<div class="stat"><small>{{ w.label }} <span class="wan-name">{{ w.name }}</span></small><b><span class="pill {{ w.state }}">{{ w.state }}</span></b></div>{% endfor %}
@@ -81,7 +81,9 @@
       {% if action == "cycle" and w.poe and (w.poe.good is false or (w.poe.power is not none and w.poe.power < 0.3)) %}<p class="bad">&#10007; Port {{ w.port }} isn't supplying PoE: the modem is unplugged, on its own 12 V supply, or PoE dropped. This will be refused.</p>{% endif %}
       {% if w.is_uplink %}<p class="warn">&#9888; Primary WAN: connections will drop.</p>{% endif %}
       {% for o in s.wans if o.key != w.key and o.state != "up" %}<p class="warn">&#9888; {{ o.label }} is {{ o.state }}: you may lose internet.</p>{% endfor %}
-      {% if s.busy %}<p class="warn">&#9888; {{ s.busy.label }} still recovering: this will be refused.</p>{% endif %}
+      {% if s.busy and action == "bounce" %}{% if s.busy.pending and (s.busy.wan == w.key or s.busy.port == w.port) %}<p class="warn">&#9888; A {{ s.busy.what }} of this port is running now: this will be refused until it finishes.</p>
+      {% else %}<p class="note">{{ s.busy.label }} is still recovering from a {{ s.busy.what }}; a manual bounce goes ahead anyway.</p>{% endif %}
+      {% elif s.busy %}<p class="warn">&#9888; {{ s.busy.label }} still recovering: this will be refused.</p>{% endif %}
       <form method="post" action="{{ url_for('bounce' if action == 'bounce' else 'cycle', key=w.key) }}" class="row">{{ csrf() }}
         <button type="button" onclick="this.closest('dialog').close()">Cancel</button>
         {% if not w.problems %}<button class="danger">{{ "Bounce" if action == "bounce" else "Power-cycle" }}</button>{% endif %}

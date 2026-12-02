@@ -4,18 +4,34 @@ Status comes from the classic endpoint stat/device (the gateway's wan1/wan2 bloc
 port_table). Power cycles use the official Integration API, falling back to the classic
 devmgr command if that fails.
 """
+import hashlib
 import ipaddress
+import os
+import socket
+import ssl
+from urllib.parse import urlsplit
 
 import requests
 import urllib3
+from requests.adapters import HTTPAdapter
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+# "Private" here means: the modem handed out its own LAN address instead of passing the public one through.
+# The carriers' shared range 100.64.0.0/10 is NOT in the list: a SIM behind carrier-grade NAT gets such an address
+# from the carrier while everything works, and power-cycling the modem can't change it.
 PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",  # RFC 1918
-    "100.64.0.0/10",                                   # carrier-grade NAT
     "169.254.0.0/16",                                  # link-local (no DHCP answer)
 )]
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_cgnat(ip):
+    try:
+        return ipaddress.ip_address(ip) in CGNAT_NET
+    except ValueError:
+        return False
 
 
 def is_private(ip):
@@ -32,8 +48,49 @@ class UniFiError(Exception):
         self.status = status       # HTTP status if the gateway answered, None for timeouts / connection errors
 
 
+class CertChanged(UniFiError):
+    """The gateway shows another certificate than the remembered one: nothing is sent to it."""
+
+
+def normalize_fingerprint(text):
+    """A SHA-256 fingerprint as 64 lowercase hex digits ("AA:BB:..." and spaces are accepted), or None."""
+    fp = "".join(c for c in str(text or "").lower() if c in "0123456789abcdef")
+    return fp if len(fp) == 64 else None
+
+
+def fetch_fingerprint(url, timeout=10):
+    """SHA-256 of the certificate the server at `url` shows right now. Nothing is sent but the TLS handshake."""
+    parts = urlsplit(url)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((parts.hostname, parts.port or 443), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=parts.hostname) as tls:
+            return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+
+
+class _PinnedAdapter(HTTPAdapter):
+    """Every connection must show the certificate with this SHA-256 fingerprint, or the handshake fails - before
+    the request, and with it the API key, is sent."""
+
+    def __init__(self, fingerprint, **kwargs):
+        self._fingerprint = fingerprint
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["assert_fingerprint"] = self._fingerprint
+        kwargs["assert_hostname"] = False
+        super().init_poolmanager(*args, **kwargs)
+
+
 class UniFi:
-    def __init__(self, url, api_key, site="default", verify=False, timeout=10):
+    """verify=True checks the gateway's certificate against the system's authorities (a gateway with a real
+    certificate). Otherwise, with `pin_file` or `pin` given, the gateway's self-signed certificate is pinned:
+    remembered the first time it is seen (in pin_file) or set by hand (pin), and from then on the API key is only
+    ever sent to a gateway that shows that same certificate. With neither, nothing is checked (tests)."""
+
+    def __init__(self, url, api_key, site="default", verify=False, timeout=10, pin=None, pin_file=None,
+                 fetch=fetch_fingerprint):
         self.url = url.rstrip("/")
         self.site = site
         self.timeout = timeout
@@ -42,10 +99,61 @@ class UniFi:
         self.session.headers.update({"X-API-KEY": api_key, "Accept": "application/json"})
         self._site_id = None
         self._device_ids = {}
+        self._pin_file, self._fetch = pin_file, fetch
+        self.pin = normalize_fingerprint(pin)
+        self.pin_source = "set by hand (UNIFI_CERT_SHA256)" if self.pin else None
+        self.pin_note = None              # one line for the event log when a certificate was just remembered
+        self._pinning = not verify and bool(pin or pin_file)
+        if pin and not self.pin:
+            raise ValueError("UNIFI_CERT_SHA256 is not a SHA-256 fingerprint (64 hex digits)")
+        if self._pinning and not self.pin and pin_file and os.path.exists(pin_file):
+            with open(pin_file) as f:
+                self.pin = normalize_fingerprint(f.read())
+            if not self.pin:
+                raise ValueError(f"{pin_file} does not hold a SHA-256 fingerprint; delete it to remember the "
+                                 f"gateway's certificate anew")
+            self.pin_source = f"remembered in {os.path.basename(pin_file)}"
+        if self.pin:
+            self.session.mount("https://", _PinnedAdapter(self.pin))
+
+    def _ensure_pin(self):
+        """First contact: remember the certificate the gateway shows (trust on first use), before any request."""
+        if not self._pinning or self.pin:
+            return
+        try:
+            seen = normalize_fingerprint(self._fetch(self.url, self.timeout))
+        except (OSError, ssl.SSLError) as e:
+            raise UniFiError(f"can't read the gateway's certificate: {e.__class__.__name__}: {e}") from e
+        if not seen:
+            raise UniFiError("can't read the gateway's certificate")
+        self.pin = seen
+        self.pin_note = (f"Remembered the gateway's certificate (SHA-256 {seen[:16]}...). From now on the API key is "
+                         f"only sent to a gateway that shows this certificate")
+        try:
+            tmp = self._pin_file + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(seen + "\n")
+            os.replace(tmp, self._pin_file)
+            self.pin_source = f"remembered in {os.path.basename(self._pin_file)}"
+        except OSError as e:
+            # Still pinned for as long as this process runs; the next start remembers whatever it sees then.
+            self.pin_source = "remembered until the next restart"
+            self.pin_note += f" (it could not be saved: {e.__class__.__name__}: {e}; it holds until the next restart)"
+        self.session.mount("https://", _PinnedAdapter(seen))
 
     def _request(self, method, path, **kwargs):
+        self._ensure_pin()
         try:
             r = self.session.request(method, self.url + path, timeout=self.timeout, **kwargs)
+        except requests.exceptions.SSLError as e:
+            if self.pin and "ingerprint" in str(e):
+                where = self._pin_file or "UNIFI_CERT_SHA256"
+                raise CertChanged(
+                    f"the gateway shows a DIFFERENT certificate than the one remembered ({self.pin[:16]}...). Nothing "
+                    f"was sent to it. If the gateway's certificate was renewed on purpose, delete {where} (or set "
+                    f"the new fingerprint) and restart the watchdog; if not, something else is answering at "
+                    f"{self.url}") from e
+            raise UniFiError(f"{method} {path}: {e.__class__.__name__}: {e}") from e
         except requests.RequestException as e:
             raise UniFiError(f"{method} {path}: {e.__class__.__name__}: {e}") from e
         if r.status_code >= 400:

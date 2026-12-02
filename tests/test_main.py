@@ -45,7 +45,7 @@ class WebTests(unittest.TestCase):
                               "state": "done", "down_mbps": 412.3, "up_mbps": 38.1, "idle_ms": 30, "down_ms": 80,
                               "up_ms": 120, "data_mb": 650, "colo": "LAX",
                               "link": {"kind": "cell", "type": "5G-NSA", "carriers": "B66: 20 MHz + N77: 100 MHz",
-                                       "total_mhz": 120, "nr_sinr": 14}})
+                                       "total_mhz": 120, "nr_sinr": 14}, "carrier": "T-Mobile", "sim_slot": "2"})
         main.speed_store.add({"ts": now - 30, "wan": "wan2", "label": "AT&T", "trigger": "scheduled 19:00",
                               "state": "done", "down_mbps": 88.0, "up_mbps": 17.5, "data_mb": 120,
                               "link": {"kind": "dsl", "sync_down": 100000, "sync_up": 20000, "pairs_up": 2,
@@ -58,7 +58,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.c.get(url).status_code, 200, url)
         body = self.c.get("/speed").get_data(as_text=True)
         for text in ("412.3", "B66: 20 MHz + N77: 100 MHz", "3.44", "88%", "DSL sync 100.0/20.0 Mbps", "WAN is down",
-                     "By carrier setup", "Speed tests"):
+                     "By carrier setup", "Speed tests", "Provider", "T-Mobile", "SIM 2"):
             self.assertIn(text, body)
         self.assertIn("Speed test", self.c.get("/settings/all").get_data(as_text=True))
         with self.c.session_transaction() as sess:

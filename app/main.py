@@ -14,10 +14,11 @@ import time
 from datetime import datetime, timedelta
 from functools import wraps
 
-from flask import (Flask, abort, flash, jsonify, redirect, render_template, request, send_from_directory,
+from flask import (Flask, abort, flash, g, jsonify, redirect, render_template, request, send_from_directory,
                    session, url_for)
 from waitress import serve
 
+import apitokens
 import config
 import icon
 import pages as modem_pages
@@ -27,7 +28,7 @@ from capture import Capturer, schedule_slot
 from modem import SSH_SENSORS, ModemSensors, ModemStore, ModemWatch
 from monitor import Monitor
 from speedtest import SpeedStore, SpeedTester, by_setup, link_text
-from store import Events, Probes, Settings
+from store import migrate_wan_keys, wan_label_map, Events, Probes, Settings
 from unifi import UniFi, UniFiError
 from version import VERSION
 
@@ -91,8 +92,15 @@ if settings.data.get("settings_version", 1) < 6:   # v6: AT+CBC (supply voltage)
     settings.data["settings_version"] = 6
 settings.set()                                # write any newly added settings to the file
 cfg = config.monitor_cfg(settings.data)
+# The gateway's certificate is self-signed, so it can't be checked against an authority. Instead it is pinned:
+# remembered in /data/unifi-cert.sha256 the first time it is seen, or set with UNIFI_CERT_SHA256, and the API key
+# is only sent to a gateway that shows it. UNIFI_CERT_PIN=off turns that off; UNIFI_VERIFY_SSL=true is for a
+# gateway with a real certificate.
+_pin_on = os.environ.get("UNIFI_CERT_PIN", "on").lower() not in ("0", "off", "false", "no")
 client = UniFi(UNIFI_URL, os.environ["UNIFI_API_KEY"], os.environ.get("UNIFI_SITE", "default"),
-               os.environ.get("UNIFI_VERIFY_SSL", "false").lower() in ("1", "true", "yes"))
+               os.environ.get("UNIFI_VERIFY_SSL", "false").lower() in ("1", "true", "yes"),
+               pin=os.environ.get("UNIFI_CERT_SHA256") if _pin_on else None,
+               pin_file=os.path.join(DATA, "unifi-cert.sha256") if _pin_on else None)
 
 
 def is_att(key, label):
@@ -151,7 +159,22 @@ monitor = Monitor(cfg, client, events, settings, capture=capturer, bouncer=bounc
                   probe_history=probe_history, modem=modem)
 # Speed tests: run by the probe containers on request, saved with the line's channel widths / sync rates
 speed_store = SpeedStore(os.path.join(DATA, "speed.db"))
+# v3.12: history is keyed by the WAN id; map any rows saved under a WAN's name back to its id (normally none)
+try:
+    _moved = migrate_wan_keys([os.path.join(DATA, n) for n in ("events.db", "probes.db", "modem.db", "speed.db")],
+                              config.WAN_KEYS, wan_label_map(os.path.join(DATA, "speed.db"),
+                                                             {k: settings.data.get(f"{k}_label") for k in config.WAN_KEYS}))
+    if _moved:
+        events.add("info", None, "History saved under a WAN's name moved to its WAN id: " +
+                   ", ".join(f"{t} {n}" for t, n in _moved.items()))
+except Exception as _e:   # never block startup over this
+    events.add("error", None, f"Mapping name-keyed history to WAN ids failed: {_e}")
 speed = SpeedTester(speed_store, events, settings, monitor, modem=modem, probe_dir=PROBE_DIR)
+# API tokens (Authorization: Bearer ...): made on the Settings page or with `python apitokens.py create`
+api_tokens = apitokens.ApiTokens(os.path.join(DATA, "api_tokens.json"))
+api_limits = apitokens.RateLimit()
+API_SPEED_EVERY = 300        # an API client may start one speed test per WAN every 5 minutes
+API_CAPTURE_EVERY = 60       # and save one set of modem pages per WAN a minute
 
 
 def apply_settings():
@@ -169,6 +192,7 @@ app.config.update(SECRET_KEY=secret_key(), SESSION_COOKIE_HTTPONLY=True, SESSION
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 failed_logins = {}  # ip -> [timestamps]
+failed_tokens = {}  # ip -> [timestamps] of bad API tokens
 
 
 @app.template_filter("when")
@@ -185,13 +209,58 @@ def fmt_dur(seconds):
     return f"{h}h {m}m" if h else (f"{m}m {s}s" if m else f"{s}s")
 
 
+def bearer_token():
+    """The token from `Authorization: Bearer <token>`; '' if that header is there but isn't a bearer token;
+    None if there's no Authorization header."""
+    h = request.headers.get("Authorization")
+    if h is None:
+        return None
+    parts = h.split(None, 1)
+    return parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
+
+
+def api_auth():
+    """Check the request's API token. -> None if it may go ahead (g.api_token set), else an error response.
+    The session cookie is ignored on these requests, so a token request never needs (or gets) the CSRF check."""
+    ip = request.remote_addr or "?"
+    now = time.time()
+    recent = [t for t in failed_tokens.get(ip, []) if now - t < 900]
+    failed_tokens[ip] = recent
+    if len(recent) >= 10:
+        return jsonify(error="too many bad tokens - wait 15 minutes"), 429
+    rec = api_tokens.verify(bearer_token())
+    if not rec:
+        recent.append(now)
+        if len(recent) in (1, 10):              # the token itself is never logged
+            events.add("warn", None, f"API call with a bad or revoked token from {ip} ({request.method} {request.path})")
+        return jsonify(error="bad or revoked API token"), 401
+    if not apitokens.allowed(rec["scope"], request.endpoint):
+        events.add("warn", None, f"API token '{rec['name']}' ({rec['scope']}) refused: {request.method} {request.path}")
+        return jsonify(error=f"this token's scope ({rec['scope']}) doesn't allow {request.path}"), 403
+    g.api_token = rec
+    line = f"API token '{rec['name']}' from {ip}: {request.method} {request.full_path.rstrip('?')}"
+    if request.method == "GET":
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [api] {line}", flush=True)   # container log only
+    else:
+        events.add("info", None, line)                                            # changes go in the event log too
+    return None
+
+
 def login_required(view):
     @wraps(view)
     def wrapper(*args, **kwargs):
-        if not session.get("auth"):
+        if bearer_token() is not None:          # API call: the token decides, the session cookie is ignored
+            err = api_auth()
+            if err:
+                return err
+        elif not session.get("auth"):
             return redirect(url_for("login", next=request.path))
         return view(*args, **kwargs)
     return wrapper
+
+
+def is_api():
+    return getattr(g, "api_token", None) is not None
 
 
 def csrf_token():
@@ -207,6 +276,8 @@ app.jinja_env.globals["version"] = VERSION
 @app.before_request
 def check_csrf():
     if request.method == "POST" and request.endpoint != "login":
+        if bearer_token() is not None:          # token requests ignore the session, so CSRF can't apply
+            return
         sent, expected = request.form.get("csrf", ""), session.get("csrf", "")
         if not expected or not hmac.compare_digest(sent, expected):
             abort(400, "bad CSRF token - reload the page")
@@ -380,6 +451,35 @@ def api_status():
     return jsonify(monitor.snapshot())
 
 
+@app.get("/api/settings")
+@login_required
+def api_settings_get():
+    """All settings (secrets aren't settings: they come from the environment) with their label and type."""
+    return jsonify(settings={k: settings.data.get(k) for k in config.FIELDS},
+                   fields={k: {"group": f[0], "label": f[1], "kind": f[2]} for k, f in config.FIELDS.items()})
+
+
+@app.route("/api/settings", methods=["PATCH"])
+@login_required
+def api_settings_patch():
+    """Change only the settings named in the JSON body, e.g. {"wan1_label": "Verizon"}: each is checked the same
+    way as on the Settings page, the rest stay as they are. API tokens (full scope) only - the session has no CSRF
+    check for PATCH. Returns {"ok", "changed": {key: {"old", "new"}}}; 400 for unknown keys or bad values."""
+    if bearer_token() is None:
+        return jsonify(ok=False, error="PATCH /api/settings needs an API token"), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not body:
+        return jsonify(ok=False, error="send a JSON object of the settings to change"), 400
+    unknown = sorted(k for k in body if k not in config.FIELDS)
+    if unknown:
+        return jsonify(ok=False, error="unknown setting(s): " + ", ".join(unknown)), 400
+    changes = {}
+    errors = save_settings(body, partial=True, source=f"API token '{g.api_token['name']}'", changes=changes)
+    if errors:
+        return jsonify(ok=False, error="; ".join(errors)), 400
+    return jsonify(ok=True, changed=changes)
+
+
 @app.get("/api/last-check")
 @login_required
 def api_last_check():
@@ -395,12 +495,16 @@ def cycle(key):
     return redirect(url_for("dashboard"))
 
 
-def save_settings(form, partial):
+def save_settings(form, partial, source="the web page", changes=None):
+    """Validate and save. Returns the errors (nothing is saved if there are any). changes, when a dict, gets
+    {key: {"old", "new"}} for what actually changed."""
     new, errors = config.validate(form, partial=partial)
     if errors:
         return errors
     old = dict(settings.data)
     changed = {k: v for k, v in new.items() if old.get(k) != v}
+    if changes is not None:
+        changes.update({k: {"old": old.get(k), "new": v} for k, v in changed.items()})
     if changed:
         settings.set(**changed)
         apply_settings()
@@ -411,7 +515,7 @@ def save_settings(form, partial):
                 parts.append(f"{label} changed")
             else:
                 parts.append(f"{label}: {old.get(k)} -> {v}")
-        events.add("info", None, "Settings changed from the web page: " + "; ".join(parts))
+        events.add("info", None, f"Settings changed from {source}: " + "; ".join(parts))
     return []
 
 
@@ -467,12 +571,18 @@ def all_settings():
             return redirect(url_for("all_settings"))
         values = {**settings.data, **form}
         flash("Not saved: " + "; ".join(errors), "error")
+    return settings_page(values)
+
+
+def settings_page(values=None, new_token=None):
+    values = settings.data if values is None else values
     return render_template("settings.html", s=monitor.snapshot(), values=values, fields=config.FIELDS,
                            groups=config.GROUPS, schedules=config.SCHEDULES,
                            wan_names={k: settings.data[f"{k}_label"] for k in config.WAN_KEYS},
                            defaults={k: f[3] for k, f in config.FIELDS.items()},
                            codes={k: bool(v) or k in capture_auth() for k, v in capture_codes().items()},
-                           pubkey=public_key(),
+                           pubkey=public_key(), api_tokens=api_tokens.list(), new_token=new_token,
+                           api_scopes=apitokens.SCOPES,
                            addresses={"UNIFI_URL": UNIFI_URL,
                                       "ATT_GATEWAY": config.expand("{ATT_GATEWAY}"),
                                       "QUECTEL_GATEWAY": config.expand("{QUECTEL_GATEWAY}")})
@@ -545,6 +655,11 @@ def relearn(key):
 @app.post("/bounce/<key>")
 @login_required
 def bounce(key):
+    """Manual bounce (always allowed, see Monitor.manual_bounce). With an API token: JSON {"ok", "message"},
+    409 when refused."""
+    if bearer_token() is not None and getattr(g, "api_token", None):
+        ok, msg = monitor.manual_bounce(key, f"requested over the API (token '{g.api_token['name']}')")
+        return jsonify(ok=ok, message=msg), (200 if ok else 409)
     ok, msg = monitor.manual_bounce(key)
     flash(msg, "ok" if ok else "error")
     return redirect(url_for("dashboard"))
@@ -587,8 +702,18 @@ def bounce_forget_host_key():
 def capture_now(key):
     w = next((w for w in monitor.wans if w.key == key), None)
     if not w or not capturer.has(key):
+        if is_api():
+            return jsonify(ok=False, error="no modem pages are configured for that WAN"), 404
         flash("No modem pages are configured for that WAN", "error")
         return redirect(url_for("dashboard"))
+    if is_api():
+        wait = api_limits.check(f"capture:{key}", API_CAPTURE_EVERY)
+        if wait:
+            return jsonify(ok=False, error=f"pages for {key} were saved less than a minute ago", retry_after=wait), 429
+        name = monitor.save_pages(w, f"on request from API token '{g.api_token['name']}'")
+        if not name:
+            return jsonify(ok=False, error="nothing could be saved - see the log"), 502
+        return jsonify(ok=True, name=name, pages=[k for k, _ in capturer.pages(name) or []])
     name = monitor.save_pages(w, "on request from the web page")
     flash(f"Saved as {name}" if name else "Nothing could be saved - see the log", "ok" if name else "error")
     if not name:
@@ -710,7 +835,7 @@ def speed_page():
         link = r.get("link") or {}
         r["per_mhz"] = round(r["down_mbps"] / link["total_mhz"], 2)             if r["down_mbps"] and link.get("kind") == "cell" and link.get("total_mhz") else None
         r["of_sync"] = round(100 * r["down_mbps"] * 1000 / link["sync_down"])             if r["down_mbps"] and link.get("kind") == "dsl" and link.get("sync_down") else None
-    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows), days=days,
+    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, {w.key: w.label for w in monitor.wans}), days=days,
                            running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
                            targets=speed.targets())
 
@@ -718,10 +843,114 @@ def speed_page():
 @app.post("/speed/run")
 @login_required
 def speed_run():
-    only = request.form.get("wan") or None
+    only = request.form.get("wan") or (request.get_json(silent=True) or {}).get("wan") or None
+    if is_api():
+        keys = [k for k, _ in speed.targets() if only is None or k == only]
+        if not keys:
+            return jsonify(ok=False, error="nothing to test (unknown WAN, or it's turned off)"), 400
+        waits = {k: api_limits.check(f"speed:{k}", API_SPEED_EVERY) for k in keys}
+        if any(waits.values()):
+            for k, w in waits.items():          # give back the slots of the WANs that weren't refused
+                if not w:
+                    api_limits.release(f"speed:{k}")
+            return jsonify(ok=False, error="one API speed test per WAN every 5 minutes",
+                           retry_after=max(waits.values())), 429
+        ok, msg = speed.start(f"on request from API token '{g.api_token['name']}'", only=only)
+        if not ok:
+            for k in keys:
+                api_limits.release(f"speed:{k}")
+        return jsonify(ok=ok, message=msg, wans=keys), (202 if ok else 409)
     ok, msg = speed.start("on request from the web page", only=only)
     flash(msg, "ok" if ok else "error")
     return redirect(url_for("speed_page"))
+
+
+@app.get("/api/speed")
+@login_required
+def api_speed():
+    """Speed-test history (newest first) and the run in progress. ?days=&wan="""
+    try:
+        days = max(1, min(int(request.args.get("days") or 30), speed_store.keep_days))
+    except ValueError:
+        days = 30
+    return jsonify(running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
+                   results=speed_store.recent(time.time() - days * 86400, wan=request.args.get("wan") or None))
+
+
+@app.get("/api/captures")
+@login_required
+def api_captures():
+    """Saved modem page sets, newest first. ?wan=&date=YYYY-MM-DD&limit="""
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 50), 2000))
+    except ValueError:
+        limit = 50
+    day = (request.args.get("date") or "").replace("-", "") or None
+    names = capturer.list(request.args.get("wan") or None, day)[:limit]
+    return jsonify([{"name": n, "reason": capturer.meta(n).get("reason", "")} for n in names])
+
+
+@app.get("/api/captures/<name>")
+@login_required
+def api_capture(name):
+    """One saved page set as text: {page: text}."""
+    files = capturer.files(name)
+    if files is None:
+        abort(404)
+    return jsonify(name=name, meta=capturer.meta(name), pages=dict(files))
+
+
+@app.get("/api/events")
+@login_required
+def api_events():
+    """The event log, newest first. ?limit=&wan=&level="""
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 100), 1000))
+    except ValueError:
+        limit = 100
+    return jsonify(events.recent(limit, request.args.get("wan") or None, request.args.get("level") or None))
+
+
+@app.get("/api/whoami")
+@login_required
+def api_whoami():
+    """Which token this request is using (None on the web session)."""
+    t = getattr(g, "api_token", None)
+    return jsonify(token={k: t[k] for k in ("id", "name", "scope")} if t else None, version=VERSION)
+
+
+def _form_or_json(key):
+    return request.form.get(key) or (request.get_json(silent=True) or {}).get(key)
+
+
+@app.post("/settings/api-tokens")
+@login_required
+def api_token_create():
+    """Make a token. It's shown once, on the page (or JSON) that comes back; only its hash is kept."""
+    try:
+        token, rec = api_tokens.create(_form_or_json("name"), _form_or_json("scope") or "full")
+    except ValueError as e:
+        if is_api():
+            return jsonify(ok=False, error=str(e)), 400
+        flash(f"Token not made: {e}", "error")
+        return redirect(url_for("all_settings") + "#api-tokens")
+    who = f"API token '{g.api_token['name']}'" if is_api() else "the web page"
+    events.add("info", None, f"API token '{rec['name']}' ({rec['scope']}) made from {who}")
+    if is_api():
+        return jsonify(ok=True, token=token, **rec), 201
+    return settings_page(new_token={"token": token, **rec})
+
+
+@app.post("/settings/api-tokens/<token_id>/revoke")
+@login_required
+def api_token_revoke(token_id):
+    rec = api_tokens.revoke(token_id)
+    if rec:
+        events.add("info", None, f"API token '{rec['name']}' revoked")
+    if is_api():
+        return jsonify(ok=bool(rec)), (200 if rec else 404)
+    flash(f"Token '{rec['name']}' revoked" if rec else "No active token with that id", "ok" if rec else "error")
+    return redirect(url_for("all_settings") + "#api-tokens")
 
 
 @app.get("/captures/<name>/text")
@@ -738,11 +967,14 @@ def capture_schedule():
     last_key = None
     time.sleep(60)
     while True:
-        key = schedule_slot(settings.get("capture_schedule"), datetime.now(), last_key)
-        if key:
-            last_key = key
-            for w in capture_wans():
-                monitor.save_pages(w, f"({settings.get('capture_schedule')})", quiet=True)
+        try:
+            key = schedule_slot(settings.get("capture_schedule"), datetime.now(), last_key)
+            if key:
+                last_key = key
+                for w in capture_wans():
+                    monitor.save_pages(w, f"({settings.get('capture_schedule')})", quiet=True)
+        except Exception as e:     # one failed save (disk full, log not writable) must not end the schedule
+            print(f"[error] Scheduled page save failed: {e.__class__.__name__}: {e}", flush=True)
         time.sleep(30)
 
 
@@ -793,9 +1025,19 @@ def speed_schedule():
 
 @app.get("/healthz")
 def healthz():
-    last = monitor.last_check
-    stale = last is None or time.time() - last > cfg["check_interval"] * 4
-    return ("stale", 503) if stale and time.time() - START > 120 else ("ok", 200)
+    return health(monitor.last_loop, monitor.is_alive(), time.time(), START, cfg["check_interval"])
+
+
+def health(last_loop, thread_alive, now, started, interval):
+    """Healthy = the watch loop is going round. Not being able to read the gateway (it is updating, the network is
+    down) is not unhealthy: the loop is alive and the dashboard says what's wrong. A loop that stopped is."""
+    if now - started <= 120:
+        return "ok", 200
+    if not thread_alive:
+        return "watch loop stopped", 503
+    if last_loop is None or now - last_loop > max(interval * 4, 120):
+        return "watch loop stuck", 503
+    return "ok", 200
 
 
 START = time.time()

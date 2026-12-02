@@ -3,6 +3,7 @@ details). Run: python tests/test_speedtest.py"""
 import json
 import os
 import sys
+import sqlite3
 import tempfile
 import threading
 import time
@@ -19,7 +20,8 @@ import speedtest  # noqa: E402
 from monitor import Monitor  # noqa: E402
 from store import Events, Probes, Settings  # noqa: E402
 
-CELL = {"network": {"type": "5G-NSA", "bandwidth_details": "B66: 20 MHz + N77: 100 MHz", "total_bandwidth_mhz": 120},
+CELL = {"network": {"type": "5G-NSA", "bandwidth_details": "B66: 20 MHz + N77: 100 MHz", "total_bandwidth_mhz": 120,
+                    "carrier": "T-Mobile", "sim_slot": 2},
         "device": {"temperature": 48}, "lte": {"rsrp": -88}, "nr": {"rsrp": -95, "sinr": 14}}
 
 
@@ -36,6 +38,12 @@ class ParseTests(unittest.TestCase):
         _, err = config.validate({"speedtest_times": "1:30, noon"})
         self.assertIn("noon", err[0])
         self.assertEqual(config.initial_values()["speedtest_times"], "01:30, 04:30, 19:00")
+
+    def test_provider_of(self):
+        self.assertEqual(speedtest.provider_of(CELL), ("T-Mobile", "2"))
+        self.assertEqual(speedtest.provider_of({"network": {"carrier": " Verizon ", "sim_slot": ""}}), ("Verizon", None))
+        for bad in (None, {}, {"network": "x"}, {"network": {"carrier": {"a": 1}}}):
+            self.assertEqual(speedtest.provider_of(bad), (None, None))
 
     def test_doh(self):
         body = json.dumps({"Status": 0, "Answer": [{"type": 5, "data": "x.example."},
@@ -146,16 +154,40 @@ class ProbeRequestTests(unittest.TestCase):
 
 
 class FakeModem:
-    def __init__(self):
+    def __init__(self, broken=False):
         self.status = {}
         self.samples = 0
+        self.broken = broken
 
     def qm_wans(self):
         return ["wan1"]
 
     def sample(self, wan):
         self.samples += 1
+        if self.broken:
+            raise RuntimeError("QManager login failed")
         self.status[wan] = {"ts": time.time(), "data": CELL}
+
+
+class StoreMigrationTests(unittest.TestCase):
+    def test_old_database_gets_provider_columns(self):
+        path = os.path.join(tempfile.mkdtemp(), "speed.db")
+        with sqlite3.connect(path) as db:                 # the v3.9 table, with one row
+            db.execute("CREATE TABLE speedtests (ts REAL, wan TEXT, label TEXT, trigger TEXT, state TEXT, "
+                       "down_mbps REAL, up_mbps REAL, idle_ms REAL, down_ms REAL, up_ms REAL, data_mb REAL, "
+                       "colo TEXT, exit_ip TEXT, error TEXT, link TEXT)")
+            db.execute("INSERT INTO speedtests VALUES (?, 'wan1', 'Verizon', 't', 'done', 100, 10, NULL, NULL, "
+                       "NULL, NULL, NULL, NULL, NULL, NULL)", (time.time() - 60,))
+        store = speedtest.SpeedStore(path)
+        speedtest.SpeedStore(path)                        # a second start changes nothing
+        with sqlite3.connect(path) as db:
+            cols = [r[1] for r in db.execute("PRAGMA table_info(speedtests)")]
+        self.assertEqual(cols[-2:], ["carrier", "sim_slot"])
+        store.add({"ts": time.time(), "wan": "wan1", "label": "T-Mobile", "state": "done", "down_mbps": 200,
+                   "link": {"kind": "cell"}, "carrier": "T-Mobile", "sim_slot": "2"})
+        new, old = store.recent(0)
+        self.assertEqual((old["down_mbps"], old["carrier"], old["sim_slot"]), (100, None, None))
+        self.assertEqual((new["carrier"], new["sim_slot"], new["link"]), ("T-Mobile", "2", {"kind": "cell"}))
 
 
 class TesterTests(unittest.TestCase):
@@ -222,6 +254,8 @@ class TesterTests(unittest.TestCase):
         rows = {r["wan"]: r for r in self.store.recent(0)}
         self.assertEqual(rows["wan1"]["down_mbps"], 412.3)
         self.assertEqual(rows["wan1"]["link"]["carriers"], "B66: 20 MHz + N77: 100 MHz")
+        self.assertEqual((rows["wan1"]["carrier"], rows["wan1"]["sim_slot"]), ("T-Mobile", "2"))
+        self.assertEqual((rows["wan2"]["carrier"], rows["wan2"]["sim_slot"]), (None, None))   # no modem on it
         self.assertEqual(rows["wan1"]["data_mb"], 650.0)
         self.assertEqual(self.modem.samples, 1)              # read once, during the download
         self.assertEqual(rows["wan2"]["link"]["sync_down"], 100000)
@@ -245,6 +279,26 @@ class TesterTests(unittest.TestCase):
         self.assertEqual((rows["wan2"]["state"], rows["wan2"]["error"]), ("skipped", "WAN is down"))
         self.assertEqual(rows["wan1"]["state"], "failed")
         self.assertIn("didn't start", rows["wan1"]["error"])
+        self.assertEqual(rows["wan1"]["carrier"], "T-Mobile")      # noted even though the test never ran
+        self.assertIsNone(rows["wan2"]["carrier"])
+
+    def test_provider_read_failure_never_fails_the_test(self):
+        self.t.modem = FakeModem(broken=True)
+        self.results = {"wan1": self.done(300.0, 30.0)}
+        self.settings.set(wan2_enabled=False)
+        self.assertTrue(self.t.start("test")[0])
+        self.t.thread.join(10)
+        (row,) = self.store.recent(0)
+        self.assertEqual((row["state"], row["down_mbps"], row["carrier"]), ("done", 300.0, None))
+
+    def test_provider_uses_recent_status_without_a_new_read(self):
+        self.modem.status["wan1"] = {"ts": self.clock.t - 60, "data": CELL}
+        self.assertEqual(self.t._provider("wan1"), ("T-Mobile", "2"))
+        self.assertEqual(self.modem.samples, 0)
+        self.modem.status["wan1"]["ts"] = self.clock.t - speedtest.PROVIDER_MAX_AGE - 1
+        self.assertEqual(self.t._provider("wan1"), ("T-Mobile", "2"))
+        self.assertEqual(self.modem.samples, 1)                  # too old: read again
+        self.assertEqual(self.t._provider("wan2"), (None, None))
 
     def test_disabled_wan_not_tested_and_one_at_a_time(self):
         self.settings.set(wan2_enabled=False)

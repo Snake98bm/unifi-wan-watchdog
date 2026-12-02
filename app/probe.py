@@ -176,6 +176,55 @@ def summarize(pings, tr):
     return ("ok" if ok else "fail"), ", ".join(parts)
 
 
+_first_hop = {"seen": False}      # the probe's own gateway has answered a ping at least once since start
+
+
+def default_gateway():
+    """The probe's next hop (the UniFi gateway's address on the probe's VLAN), or None."""
+    try:
+        out = subprocess.run(["ip", "-4", "route", "show", "default", "dev", IFACE], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"default via (\d+\.\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else None
+
+
+def ping_gateway(ip):
+    try:
+        p = subprocess.run(["ping", "-q", "-c", "2", "-W", "2", "-w", "5", ip], capture_output=True, text=True,
+                           timeout=10)
+        return parse_ping(p.stdout + p.stderr)[0] > 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def first_hop_check(state, detail, gateway=default_gateway, reach=ping_gateway, memory=_first_hop):
+    """Tell "the line is dead" from "the probe itself is cut off". When nothing on the internet answers, the
+    probe pings its own gateway. If that gateway answered earlier and doesn't now (or the probe has lost its
+    route), the fault is on the probe's side of the gateway (VLAN, switch port, Docker network): the state becomes
+    "no-gateway", which the watchdog never takes as proof against the line. A gateway that has never answered
+    proves nothing (it may not answer pings at all), so the result stays "fail" as before.
+    When the internet answers, the gateway is pinged too, only to learn that it does answer.
+    Returns (state, detail, {"ip", "ok", "seen"})."""
+    gw = gateway()
+    if state == "ok":
+        if gw and not memory["seen"] and reach(gw):
+            memory["seen"] = True
+        return state, detail, {"ip": gw, "ok": None, "seen": memory["seen"]}
+    if state != "fail":
+        return state, detail, {"ip": gw, "ok": None, "seen": memory["seen"]}
+    ok = bool(gw) and reach(gw)
+    if ok:
+        memory["seen"] = True
+        return state, detail + f", own gateway {gw} answers", {"ip": gw, "ok": True, "seen": True}
+    if memory["seen"]:
+        what = f"the probe's own gateway {gw} doesn't answer" if gw else "the probe has lost its default route"
+        return "no-gateway", f"{what}: a problem on the probe's side, not proof against the line ({detail})", \
+            {"ip": gw, "ok": False, "seen": True}
+    return state, detail, {"ip": gw, "ok": False, "seen": False}
+
+
 def probe_once():
     ip = own_ip()
     result = {"wan": WAN, "ts": time.time(), "ip": ip, "interval": INTERVAL, "targets": [], "trace": None}
@@ -187,6 +236,7 @@ def probe_once():
         result["targets"] = list(ex.map(ping, TARGETS))
         result["trace"] = tr.result()
     result["state"], result["detail"] = summarize(result["targets"], result["trace"])
+    result["state"], result["detail"], result["gateway"] = first_hop_check(result["state"], result["detail"])
     if speedtest_running():              # the link is saturated on purpose: the watchdog leaves these out
         result["speedtest"] = True
     if result["state"] == "ok":          # sites can only be checked while the internet works
