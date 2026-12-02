@@ -216,6 +216,34 @@ class LoneProbeTests(unittest.TestCase):
         self.assertFalse(alive(status, {"wan1": dict(info, up=False)})["wan1"])
         self.assertFalse(alive({"last_wan_status": {"WAN": {"alive": "true"}}}, {"wan1": info})["wan1"])
 
+    def test_gateway_alive_takes_whatever_the_firmware_sends(self):
+        """3.13 stopped watching on a gateway whose last_wan_status holds plain text, not a dict per WAN."""
+        alive = Monitor._gateway_alive
+        info = {"up": True, "availability": 100.0}
+        infos = {"wan1": info, "wan2": info}
+        self.assertEqual(alive({"last_wan_status": {"WAN": "online", "WAN2": "offline"}}, infos),
+                         {"wan1": True, "wan2": False})
+        self.assertEqual(alive({"last_wan_status": {"WAN": "online"},
+                                "last_wan_interfaces": {"WAN2": {"alive": True}}}, infos),
+                         {"wan1": True, "wan2": True})
+        for odd in ("online", ["WAN"], 5, None, {"WAN": 1, "WAN2": ["x"]}):
+            self.assertEqual(alive({"last_wan_status": odd, "last_wan_interfaces": odd}, infos),
+                             {"wan1": False, "wan2": False})
+        self.assertEqual(alive({}, {"wan1": "text", "wan2": None}), {"wan1": False, "wan2": False})
+
+    def test_text_status_from_the_gateway_does_not_stop_the_check(self):
+        real = self.gw.gateway
+
+        def text_status():
+            gw = real()
+            gw["last_wan_status"] = {"WAN": "online", "WAN2": "online"}
+            return gw
+        self.gw.gateway = text_status
+        self.state["wan2"] = "fail"
+        self.run_for(10)                                # check() must not raise, and the text vouches
+        self.assertEqual(self.bouncer.bounces, [])
+        self.assertEqual(self.mon.last_check, self.clock.t)
+
     def test_a_probe_cut_off_from_its_own_gateway_is_never_proof(self):
         self.gw.alive["wan2"] = False                   # nothing vouches for the line
         self.state["wan2"] = "no-gateway"
