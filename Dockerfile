@@ -2,7 +2,7 @@
 # digest here.
 FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
 # Keep this label the same as app/version.py (tests/test_review_313.py checks it).
-LABEL org.opencontainers.image.title="wan-watchdog" org.opencontainers.image.version="3.13"
+LABEL org.opencontainers.image.title="wan-watchdog" org.opencontainers.image.version="3.14"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data
 # openssh-client: port bounce; su-exec: the probe containers drop from root after their DHCP lease
 RUN apk add --no-cache openssh-client su-exec && adduser -D -u 1000 app && mkdir /data && chown app:app /data

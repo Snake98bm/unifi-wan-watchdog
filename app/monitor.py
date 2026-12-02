@@ -437,17 +437,25 @@ class Monitor(threading.Thread):
     @staticmethod
     def _gateway_alive(gw, infos):
         """{wan: True} where the gateway's OWN internet monitors (its pings to 1.1.1.1 / 8.8.8.8 out of that WAN)
-        say the line works without a single miss: last_wan_status says alive and availability is a full 100.
-        Anything less, or a firmware that doesn't report it, vouches for nothing."""
-        status = gw.get("last_wan_status") or {}
+        say the line works without a single miss: last_wan_status / last_wan_interfaces says alive and
+        availability is a full 100. Anything less, or a firmware that doesn't report it, vouches for nothing.
+        The fields differ between firmwares (a dict with "alive", or just the text "online"), and this is only
+        extra evidence: whatever the gateway sends, this never raises."""
         out = {}
         for key, group in (("wan1", "WAN"), ("wan2", "WAN2")):
-            info = infos.get(key) or {}
             try:
-                full = float(info.get("availability")) >= 100.0
-            except (TypeError, ValueError):
-                full = False
-            out[key] = bool((status.get(group) or {}).get("alive") is True and full and info.get("up"))
+                info = infos.get(key) or {}
+                alive = False
+                for field in ("last_wan_status", "last_wan_interfaces"):
+                    block = gw.get(field)
+                    entry = block.get(group) if isinstance(block, dict) else None
+                    if isinstance(entry, dict):
+                        alive = alive or entry.get("alive") is True
+                    elif isinstance(entry, str):
+                        alive = alive or entry.strip().lower() == "online"
+                out[key] = bool(alive and float(info.get("availability")) >= 100.0 and info.get("up"))
+            except (TypeError, ValueError, AttributeError):
+                out[key] = False
         return out
 
     def _probe_verdicts(self, infos, probes, now, gateway_alive=None):

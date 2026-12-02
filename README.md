@@ -92,7 +92,7 @@ why the line went down.
    (on the gateway itself, not unifi.ui.com).
 2. **Build the image** on the Docker host:
    ```sh
-   docker build -t local/wan-watchdog:3.13 .
+   docker build -t local/wan-watchdog:3.14 .
    ```
 3. **Data folder and SSH key** for the port bounce:
    ```sh
@@ -177,7 +177,7 @@ container log and the watchdog keeps working.
 ## Tests
 
 ```sh
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.13 tests/test_monitor.py
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.14 tests/test_monitor.py
 ```
 (also `test_modem`, `test_probe`, `test_speedtest`, `test_vpn`, `test_config`, `test_capture`, `test_pages`, `test_atparse`,
 `test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`, `test_review_313`), or all at once with
