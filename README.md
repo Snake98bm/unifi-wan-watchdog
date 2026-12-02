@@ -11,10 +11,14 @@ why the line went down.
 - **Real internet check per WAN:** a small probe container on a VLAN that the gateway routes out of that WAN
   only pings 1.1.1.1 / 8.8.8.8 and asks Cloudflare which public IP it left from. A WAN whose link and IP look
   fine but whose probe gets no reply is **offline**. Results are ignored when the probe's traffic left through
-  the other WAN, when they're stale, or when every probe fails at once. Loss and latency are kept per hour
+  the other WAN, when they're stale, or when every probe fails at once. A probe that fails alone is not believed
+  either while the gateway's own internet monitors reach the internet through that WAN without a miss, or when
+  the probe can no longer reach its own gateway: both point at the probe's VLAN, not the line, so a working line
+  is not reset. Loss and latency are kept per hour
   (Internet page). It also catches bad UniFi data: if UniFi reports a WAN down while its probe is getting out
   through that WAN's own public IP (e.g. the Network app restarting), no down timer starts.
-- **Down, offline, or stuck on a private IP for 5 min** (a modem that lost IP passthrough) → reset:
+- **Down, offline, or stuck on a private IP for 5 min** (a modem that lost IP passthrough; a carrier-grade NAT
+  address 100.64.x.x from the carrier is not counted, a reset can't change it) → reset:
   1. bounce the gateway port (link down 5 s, modem stays powered), verified on the gateway;
   2. still bad after 3 min → PoE power-cycle the port.
 - **VPN watch (optional):** a third probe on a VLAN that the gateway routes through a UniFi OpenVPN client only.
@@ -88,7 +92,7 @@ why the line went down.
    (on the gateway itself, not unifi.ui.com).
 2. **Build the image** on the Docker host:
    ```sh
-   docker build -t local/wan-watchdog:1 .
+   docker build -t local/wan-watchdog:3.13 .
    ```
 3. **Data folder and SSH key** for the port bounce:
    ```sh
@@ -150,13 +154,34 @@ curl -H "Authorization: Bearer $TOKEN" http://<watchdog>:8080/api/status
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"wan":"wan1"}' http://<watchdog>:8080/speed/run
 ```
 
+## The gateway's certificate
+
+The gateway's certificate is self-signed, so it can't be checked against an authority. The watchdog pins it
+instead: the first time it talks to the gateway it remembers the certificate's SHA-256 fingerprint in
+`unifi-cert.sha256` in the data folder (an event-log line says so), and from then on the API key is only sent to
+a gateway that shows that same certificate. If the gateway shows another one, nothing is sent and the event log
+says "the gateway shows a DIFFERENT certificate". After renewing the gateway's certificate on purpose, delete
+`unifi-cert.sha256` and restart the watchdog.
+
+- `UNIFI_CERT_SHA256`: set the fingerprint by hand instead of remembering the first one seen.
+- `UNIFI_CERT_PIN=off`: no pinning (as before 3.13).
+- `UNIFI_VERIFY_SSL=true`: for a gateway with a real certificate; checks it the normal way, no pinning.
+
+## Health
+
+`GET /healthz` answers `ok` while the watch loop is going round, also when the gateway can't be read (the
+dashboard and event log say what is wrong; restarting the container would not help). It answers 503 when the
+loop has stopped or is stuck. If the event log's database can't be written (disk full), events still go to the
+container log and the watchdog keeps working.
+
 ## Tests
 
 ```sh
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:1 tests/test_monitor.py
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.13 tests/test_monitor.py
 ```
 (also `test_modem`, `test_probe`, `test_speedtest`, `test_vpn`, `test_config`, `test_capture`, `test_pages`, `test_atparse`,
-`test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`).
+`test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`, `test_review_313`), or all at once with
+`python -m pytest tests`.
 
 ## Notes
 

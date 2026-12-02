@@ -9,14 +9,10 @@ import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
-for name in ("requests", "urllib3"):
-    if name not in sys.modules:
-        stub = types.ModuleType(name)
-        stub.Session = object
-        stub.RequestException = Exception
-        stub.exceptions = types.SimpleNamespace(InsecureRequestWarning=Warning)
-        stub.disable_warnings = lambda *a: None
-        sys.modules[name] = stub
+sys.path.insert(0, os.path.dirname(__file__))
+from _stubs import stub_http  # noqa: E402
+
+stub_http()      # monitor imports unifi, which imports requests/urllib3: stand-ins when they aren't installed
 
 import modem  # noqa: E402
 from atparse import at_html, fix_old_qcainfo, text_html  # noqa: E402

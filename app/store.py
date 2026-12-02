@@ -7,30 +7,68 @@ import time
 
 
 class Events:
+    """The event log. Writing it must never stop the watchdog: when the database can't be written (disk full,
+    file locked), the line still goes to the container log, `failed` counts it and `broken` holds the reason
+    until a write works again."""
+    PRUNE_EVERY = 500
+
     def __init__(self, path, keep_days=180):
         self.path, self.keep_days = path, keep_days
         self.lock = threading.Lock()
+        self.added = 0
+        self.failed = 0           # lines that could not be written to the database
+        self.broken = None        # why, while the latest write failed
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, level TEXT, wan TEXT, message TEXT)")
             db.execute("CREATE INDEX IF NOT EXISTS events_ts ON events (ts)")
-            db.execute("DELETE FROM events WHERE ts < ?", (time.time() - keep_days * 86400,))
+        self.prune()
 
     def _db(self):
         return sqlite3.connect(self.path, timeout=10)
 
+    def prune(self):
+        """Drop events older than keep_days. Also done every PRUNE_EVERY lines, not only at start: a container
+        that runs for months would otherwise never trim its log."""
+        try:
+            with self.lock, self._db() as db:
+                db.execute("DELETE FROM events WHERE ts < ?", (time.time() - self.keep_days * 86400,))
+        except (sqlite3.Error, OSError) as e:
+            self.broken = f"{e.__class__.__name__}: {e}"
+
     def add(self, level, wan, message):
+        """Returns the event's row id, or None when it could only be printed."""
         ts = time.time()
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} [{level}] {message}", flush=True)
-        with self.lock, self._db() as db:
-            return db.execute("INSERT INTO events VALUES (?, ?, ?, ?)", (ts, level, wan, message)).lastrowid
+        try:
+            with self.lock, self._db() as db:
+                rowid = db.execute("INSERT INTO events VALUES (?, ?, ?, ?)", (ts, level, wan, message)).lastrowid
+        except (sqlite3.Error, OSError) as e:
+            self.failed += 1
+            if not self.broken:
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} [error] The event log can't be "
+                      f"written ({e.__class__.__name__}: {e}); events only go to the container log until it can",
+                      flush=True)
+            self.broken = f"{e.__class__.__name__}: {e}"
+            return None
+        if self.broken:
+            self.broken = None
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [info] The event log can be written again "
+                  f"({self.failed} line(s) so far only went to the container log)", flush=True)
+        self.added += 1
+        if self.added % self.PRUNE_EVERY == 0:
+            self.prune()
+        return rowid
 
     def set_level(self, rowids, level):
         """Re-label events already logged (e.g. errors that turned out to be a firmware upgrade)."""
         rowids = [r for r in rowids if r]
         if not rowids:
             return
-        with self.lock, self._db() as db:
-            db.executemany("UPDATE events SET level = ? WHERE rowid = ?", [(level, r) for r in rowids])
+        try:
+            with self.lock, self._db() as db:
+                db.executemany("UPDATE events SET level = ? WHERE rowid = ?", [(level, r) for r in rowids])
+        except (sqlite3.Error, OSError) as e:
+            self.broken = f"{e.__class__.__name__}: {e}"
 
     def recent(self, limit=500, wan=None, level=None):
         sql, args = "SELECT ts, level, wan, message FROM events WHERE 1=1", []

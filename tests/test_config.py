@@ -94,13 +94,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((clean["enabled"], clean["dry_run"]), (False, False))
 
     def test_monitor_apply_config_reorders_and_renames(self):
-        for name in ("requests", "urllib3"):
-            if name not in sys.modules:
-                stub = type(sys)(name)
-                stub.Session, stub.RequestException = object, Exception
-                stub.exceptions = type("x", (), {"InsecureRequestWarning": Warning})
-                stub.disable_warnings = lambda *a: None
-                sys.modules[name] = stub
+        sys.path.insert(0, os.path.dirname(__file__))
+        from _stubs import stub_http
+        stub_http()
         from monitor import Monitor
         with mock.patch.dict(os.environ, {}, clear=True):
             v = config.initial_values()

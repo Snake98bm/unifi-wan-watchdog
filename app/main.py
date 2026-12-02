@@ -92,8 +92,15 @@ if settings.data.get("settings_version", 1) < 6:   # v6: AT+CBC (supply voltage)
     settings.data["settings_version"] = 6
 settings.set()                                # write any newly added settings to the file
 cfg = config.monitor_cfg(settings.data)
+# The gateway's certificate is self-signed, so it can't be checked against an authority. Instead it is pinned:
+# remembered in /data/unifi-cert.sha256 the first time it is seen, or set with UNIFI_CERT_SHA256, and the API key
+# is only sent to a gateway that shows it. UNIFI_CERT_PIN=off turns that off; UNIFI_VERIFY_SSL=true is for a
+# gateway with a real certificate.
+_pin_on = os.environ.get("UNIFI_CERT_PIN", "on").lower() not in ("0", "off", "false", "no")
 client = UniFi(UNIFI_URL, os.environ["UNIFI_API_KEY"], os.environ.get("UNIFI_SITE", "default"),
-               os.environ.get("UNIFI_VERIFY_SSL", "false").lower() in ("1", "true", "yes"))
+               os.environ.get("UNIFI_VERIFY_SSL", "false").lower() in ("1", "true", "yes"),
+               pin=os.environ.get("UNIFI_CERT_SHA256") if _pin_on else None,
+               pin_file=os.path.join(DATA, "unifi-cert.sha256") if _pin_on else None)
 
 
 def is_att(key, label):
@@ -960,11 +967,14 @@ def capture_schedule():
     last_key = None
     time.sleep(60)
     while True:
-        key = schedule_slot(settings.get("capture_schedule"), datetime.now(), last_key)
-        if key:
-            last_key = key
-            for w in capture_wans():
-                monitor.save_pages(w, f"({settings.get('capture_schedule')})", quiet=True)
+        try:
+            key = schedule_slot(settings.get("capture_schedule"), datetime.now(), last_key)
+            if key:
+                last_key = key
+                for w in capture_wans():
+                    monitor.save_pages(w, f"({settings.get('capture_schedule')})", quiet=True)
+        except Exception as e:     # one failed save (disk full, log not writable) must not end the schedule
+            print(f"[error] Scheduled page save failed: {e.__class__.__name__}: {e}", flush=True)
         time.sleep(30)
 
 
@@ -1015,9 +1025,19 @@ def speed_schedule():
 
 @app.get("/healthz")
 def healthz():
-    last = monitor.last_check
-    stale = last is None or time.time() - last > cfg["check_interval"] * 4
-    return ("stale", 503) if stale and time.time() - START > 120 else ("ok", 200)
+    return health(monitor.last_loop, monitor.is_alive(), time.time(), START, cfg["check_interval"])
+
+
+def health(last_loop, thread_alive, now, started, interval):
+    """Healthy = the watch loop is going round. Not being able to read the gateway (it is updating, the network is
+    down) is not unhealthy: the loop is alive and the dashboard says what's wrong. A loop that stopped is."""
+    if now - started <= 120:
+        return "ok", 200
+    if not thread_alive:
+        return "watch loop stopped", 503
+    if last_loop is None or now - last_loop > max(interval * 4, 120):
+        return "watch loop stuck", 503
+    return "ok", 200
 
 
 START = time.time()
