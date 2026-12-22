@@ -59,7 +59,7 @@ from atparse import gateway_log_html, text_html
 from dsl import WEEK as DSL_WEEK, checks as dsl_checks, _same_boot as dsl_same_boot, _up as _dsl_up
 from modem import poe_numbers
 from pages import box_uptime, dsl_degraded, dsl_lines
-from unifi import UniFiError, is_private
+from unifi import MaybeDone, UniFiError, is_private
 from version import VERSION
 
 MIN_RECOVERY_SECONDS = 120
@@ -67,6 +67,8 @@ EVENT_CAPTURE_CHECKS = 2          # bad for this many checks in a row (~30 s) ->
 ERROR_REPEAT_SECONDS = 3600       # the same error message is logged again at most this often
 EVENT_CAPTURE_EVERY = 3600        # ... but at most once an hour per WAN (AT&T's latency flapping)
 BOUNCE_RETRY_SECONDS = 1800       # bounce access lost while running -> re-check this often until it works
+GATEWAY_UNREADABLE = "Can't read the gateway:"
+CLOCK_JUMP_SECONDS = 60           # the computer's clock moved by more than this between two checks: it was corrected
 PENDING_MAX_SECONDS = 900         # a reserved slot whose action never finished is freed after this
 EXPECTED_NETWORK = {"wan1": "wan", "wan2": "wan2"}   # UniFi's port_table network_name for each WAN
 PROBE_FAILS_OFFLINE = 2           # probe results in a row with no reply at all -> "offline"
@@ -223,10 +225,13 @@ class Vpn:
 
 class Monitor(threading.Thread):
     def __init__(self, cfg, client, events, settings, clock=time.time, capture=None, bouncer=None,
-                 probe_dir=None, probe_history=None, modem=None):
+                 probe_dir=None, probe_history=None, modem=None, mono=None):
         super().__init__(daemon=True, name="wan-monitor")
         self.modem = modem        # optional: modem.ModemWatch (PoE log, temperatures, signal)
         self.cfg, self.client, self.events, self.settings, self.clock = cfg, client, events, settings, clock
+        # Runs on evenly when the computer's clock is corrected (see _follow_clock). A test's own clock has no such jumps.
+        self.mono = mono or (time.monotonic if clock is time.time else clock)
+        self._clock_offset = None
         self.capture = capture    # optional: saves a modem's pages before its port is cycled
         self.bouncer = bouncer    # optional: link bounce over the restricted SSH key
         self.probe_dir = probe_dir            # optional: where the probe containers write <wan>.json
@@ -239,8 +244,9 @@ class Monitor(threading.Thread):
         self.gw_version = None
         self.last_check = None
         self.last_loop = None     # when the watch loop last started a round (alive even if the gateway can't be read)
+        self.last_done = None     # when a check last ran to its end (also one that found the gateway unreachable)
         self.last_error = None
-        self._last_error_at = 0.0
+        self._error_times = {}    # {error text: when it was last logged}
         self._gateway_down = False
         self._box_waiting = None  # (day key, why) while today's scheduled modem reboot waits for a free moment
         self._load_cycle_state()
@@ -265,6 +271,7 @@ class Monitor(threading.Thread):
             self.last_loop = self.clock()     # the loop is alive, whatever the check below finds (see /healthz)
             try:
                 self.check()
+                self.last_done = self.clock()
             except Exception as e:  # keep the loop alive no matter what
                 self._safe_error(f"check failed: {e}")
             self._stop.wait(self.cfg["check_interval"])
@@ -287,19 +294,55 @@ class Monitor(threading.Thread):
         one line an hour and not one per check. Returns the event's row id, or None if not logged."""
         with self.lock:
             now = self.clock()
-            repeat = msg == self.last_error and now - self._last_error_at < ERROR_REPEAT_SECONDS
+            # Every text has its own hour: two lasting faults that take turns are two lines an hour.
+            repeat = abs(now - self._error_times.get(msg, float("-inf"))) < ERROR_REPEAT_SECONDS
             rowid = None if repeat else self.events.add("error", None, msg)
             if not repeat:
-                self._last_error_at = now
+                self._error_times.pop(msg, None)
+                self._error_times[msg] = now
+                while len(self._error_times) > 50:        # texts with changing numbers: only the newest are kept
+                    self._error_times.pop(next(iter(self._error_times)))
             self.last_error = msg
             return rowid
 
+    def _follow_clock(self):
+        """When the computer's clock was corrected since the last check, move every running timer along with it: a
+        line that was down for one minute is still down for one minute, not for the hours the clock jumped."""
+        offset = self.clock() - self.mono()
+        with self.lock:
+            before, self._clock_offset = self._clock_offset, offset
+            jump = 0 if before is None else offset - before
+            if abs(jump) <= CLOCK_JUMP_SECONDS:
+                return
+            for w in self.wans:
+                for name in ("down_since", "private_since", "bounced_at", "last_cycle", "last_bounce",
+                             "last_event_capture"):
+                    if getattr(w, name):
+                        setattr(w, name, getattr(w, name) + jump)
+                if w.dry["last_cycle"]:
+                    w.dry["last_cycle"] += jump
+            v = self.vpn
+            v.offline_since = v.offline_since and v.offline_since + jump
+            v.last_restart = v.last_restart and v.last_restart + jump
+            v.dry["last"] = v.dry["last"] and v.dry["last"] + jump
+            slot = self.busy
+            while slot:                               # with the window a manual bounce reserved over
+                slot["since"], slot["until"] = slot["since"] + jump, slot["until"] + jump
+                slot = slot.get("prev")
+            if self._outage:
+                self._outage["since"] += jump
+            self._error_times.clear()
+            self._save_cycle_state()
+        how = f"{abs(jump) / 60:.0f} min {'forward' if jump > 0 else 'back'}"
+        self.events.add("warn", None, f"The computer's clock was moved {how}; the waiting times were moved with it")
+
     # ---------- one check ----------
     def check(self):
+        self._follow_clock()
         try:
             gw = self.client.gateway()
         except UniFiError as e:
-            rowid = self._error(f"Can't read the gateway: {e} (no action taken)")
+            rowid = self._error(f"{GATEWAY_UNREADABLE} {e} (no action taken)")
             with self.lock:
                 self._gateway_down = True
                 if self._outage is None:
@@ -321,6 +364,8 @@ class Monitor(threading.Thread):
             if self._gateway_down:
                 self._gateway_down = False
                 self.last_error = None
+                for text in [t for t in self._error_times if t.startswith(GATEWAY_UNREADABLE)]:
+                    del self._error_times[text]           # the next outage is a new one: logged at once
                 self.events.add("info", None, "Gateway API reachable again")
             self._explain_outage(gw.get("version"), now)
             self.last_check = now
@@ -333,11 +378,12 @@ class Monitor(threading.Thread):
             self._release_busy(now)
             self._update_vpn(vpn_probe, infos, now)
             plan = self._decide(now) if self.settings.get("enabled") else None
+            slot = self.busy if plan else None
             vpn_plan = self._decide_vpn(now)                  # after _decide: a WAN reset holds the VPN back
         if plan:                                              # slow I/O runs without the lock
             w, step, why = plan
             if step == "bounce":
-                self._bounce(w, why, now)
+                self._bounce(w, why, now, slot=slot)
             else:
                 self._cycle(w, why, now, manual=False)
         if vpn_plan:
@@ -732,6 +778,16 @@ class Monitor(threading.Thread):
         self._vpn_conf, self._vpn_conf_error = want, None
 
     # ---------- WAN state ----------
+    @staticmethod
+    def _read_port(w, info, port):
+        """What the safety checks (verify) look at."""
+        w.wan_port_idx = info.get("port_idx")
+        w.port_network = port.get("network_name")
+        w.port_ifname = port.get("ifname")
+        w.poe_class = info.get("poe_class") or port.get("poe_class")
+        macs = info.get("mac_table") or []
+        w.modem_vendor = mac_vendor(macs[0].get("mac")) if macs else None
+
     def _update(self, w, info, port, now, probe=None):
         up = bool(info.get("up")) if "up" in info else bool(port.get("up"))
         ip = self._wan_ip(info)
@@ -760,12 +816,7 @@ class Monitor(threading.Thread):
                 self._error(f"saving {w.label}'s PoE reading failed: {e}")
         w.seen = True
         w.is_uplink = bool(info.get("is_uplink"))       # True = UniFi's primary (active) WAN
-        w.wan_port_idx = info.get("port_idx")
-        w.port_network = port.get("network_name")
-        w.port_ifname = port.get("ifname")
-        w.poe_class = info.get("poe_class") or port.get("poe_class")
-        macs = info.get("mac_table") or []
-        w.modem_vendor = mac_vendor(macs[0].get("mac")) if macs else None
+        self._read_port(w, info, port)
         self._learn_fingerprint(w)
         w.problems = self.verify(w)
         if not w.problems and w.problems_logged:
@@ -977,7 +1028,10 @@ class Monitor(threading.Thread):
         """[(page, html)] with the Dream Machine's recent syslog lines about this WAN's port, if bounce access works."""
         if not (self.bouncer and self.bounce_access.get("ok") and w.ifname):
             return []
-        code, out = self.bouncer.wanlog(w.ifname)
+        try:
+            code, out = self.bouncer.wanlog(w.ifname)
+        except Exception as e:                       # the modem's own pages are still saved
+            code, out = 255, f"{e.__class__.__name__}: {e}"
         if code != 0:
             return [("gateway_wan_log", text_html("gateway WAN log", f"not available: {out}"))]
         return [("gateway_wan_log", gateway_log_html(f"Dream Machine log for {w.ifname} ({w.label})", out))]
@@ -1151,11 +1205,13 @@ class Monitor(threading.Thread):
         w.capturing = threading.Thread(target=self.save_pages, args=(w, why), daemon=True, name=f"capture-{w.key}")
         w.capturing.start()
 
-    def _bounce(self, w, reason, now, manual=False):
+    def _bounce(self, w, reason, now, manual=False, slot=None):
         """Run a bounce whose slot is already reserved. Called WITHOUT the lock (the SSH call can take ~46 s).
 
         A manual bounce only bounces: it never counts as the automatic bounce step (so it can't lead to
-        a PoE cycle) and it restarts the automatic timers, giving the WAN a fresh chance."""
+        a PoE cycle) and it restarts the automatic timers, giving the WAN a fresh chance.
+        slot: the reservation made for this bounce, None when it runs beside another WAN's reset. Only its own
+        reservation is given back or replaced."""
         who = "Manual" if manual else "Automatic"
         dry = self.settings.get("dry_run") and not manual    # dry run only covers automatic actions
         with self.lock:
@@ -1180,18 +1236,21 @@ class Monitor(threading.Thread):
                                                 + ("" if manual else "; going to the PoE power cycle instead"))
                 if not manual:
                     w.bounced_at = now - self.cfg["bounce_wait_minutes"] * 60   # skip the wait
-                if self.busy and self.busy["wan"] == w.key:
-                    # give back the window a manual bounce reserved over (another WAN still recovering)
-                    self.busy = self.busy.get("prev") if manual else None
+                if slot is not None and self.busy is slot:
+                    # give back the window a manual bounce reserved over (a WAN still recovering, maybe this one)
+                    self.busy = slot.get("prev")
                 return False, f"Bounce {what}: {out}"
             if not dry:
                 self.events.add("action", w.key, f"{who} port bounce of {w.label} - verified on the gateway: {out} - {reason}")
             w.last_bounce = now
-            if not (self.busy and self.busy.get("pending") and self.busy["wan"] != w.key):
+            if (slot is not None and self.busy is slot) or not (self.busy and self.busy.get("pending")):
                 # the latest reset holds the automation back (an action still running on another port keeps
                 # the slot and sets its own window when it finishes)
-                self.busy = {"wan": w.key, "since": done, "what": "bounce",
-                             "until": done + self.cfg["bounce_wait_minutes"] * 60}
+                before = slot.get("prev") if slot is not None and self.busy is slot else self.busy
+                until = done + self.cfg["bounce_wait_minutes"] * 60
+                if before and before["wan"] == w.key:          # e.g. its power cycle's longer window: not cut short
+                    until = max(until, before["until"])
+                self.busy = {"wan": w.key, "since": done, "what": "bounce", "until": until}
             return True, "dry run logged" if dry else f"Bounce verified: {out}"
 
     def _cycle(self, w, reason, now, manual):
@@ -1204,7 +1263,13 @@ class Monitor(threading.Thread):
             self.events.add("action", w.key, f"DRY RUN: would power-cycle {w.label} (gateway port {w.port}) - {reason}")
         else:
             try:
+                refused = self._recheck_port(w)
+                if refused:
+                    raise UniFiError(f"not sent, the safety check just before it failed: {refused}")
                 via = self.client.power_cycle(self.gw_mac, w.port)
+            except MaybeDone as e:
+                # Booked as done: the modem may be restarting now, so it counts and gets its recovery time.
+                via = f"an unknown API, answer lost ({e})"
             except UniFiError as e:
                 error = str(e)
                 if "not-supplying-power" in error:
@@ -1232,6 +1297,16 @@ class Monitor(threading.Thread):
                          "until": done + self.cfg["recovery_minutes"] * 60}
             return True, "dry run logged" if dry else "power cycle sent"
 
+    def _recheck_port(self, w):
+        """Read the gateway again right before a power cycle: saving the modem's pages took a while, and the port may
+        have been changed on the Settings page. Returns what is wrong, or None."""
+        gw = self.client.gateway()
+        with self.lock:
+            port = next((p for p in gw.get("port_table", []) if p.get("port_idx") == w.port), {})
+            self._read_port(w, gw.get(w.key) or {}, port)
+            w.problems = self.verify(w)
+            return "; ".join(w.problems) or None
+
     def apply_config(self, cfg):
         """Settings page saved: new limits apply from the next check; WAN names/ports/order update in place."""
         with self.lock:
@@ -1240,6 +1315,8 @@ class Monitor(threading.Thread):
             wans = []
             for i, (key, label, port) in enumerate(cfg["wans"]):
                 w = by_key.get(key) or Wan(key, label, port, i)
+                if w.port != int(port):
+                    w.seen, w.problems = False, []        # nothing is known about the new port until the next check
                 w.label, w.port, w.priority = label, int(port), i
                 wans.append(w)
             self.wans = wans
@@ -1295,6 +1372,8 @@ class Monitor(threading.Thread):
             w = self._wan(key)
         except StopIteration:
             return None, "unknown WAN"
+        if any(o.bouncing and self._same_port(o, w) for o in self.wans):
+            return None, f"port {w.port} ({w.label}) is being bounced right now - wait for it"
         if self.busy:
             other = self._wan(self.busy["wan"])
             if self._same_port(other, w):
@@ -1317,6 +1396,8 @@ class Monitor(threading.Thread):
                 return False, "unknown WAN"
             if self.busy:
                 return False, f"{self._wan(self.busy['wan']).label} is being reset first"
+            if any(o.bouncing and self._same_port(o, w) for o in self.wans):
+                return False, f"{w.label}'s port is being bounced right now"
             now = self.clock()
             self._reserve(w, "modem reboot", now)
         if self.settings.get("dry_run") and not manual:
@@ -1351,8 +1432,8 @@ class Monitor(threading.Thread):
     def box_reboot_tick(self, now_dt):
         """Called about once a minute. Once a day, in the configured hour, reboot the chosen WAN's modem when its
         last-hour average probe latency is at least the threshold (0 = always). Returns True if a reboot was sent."""
-        if not self.settings.get("box_reboot"):
-            return False
+        if not self.settings.get("box_reboot") or not self.settings.get("enabled"):
+            return False                          # Automation off = only watch and log, the modem reboot too
         key = now_dt.strftime("%Y%m%d")
         if self.settings.get("box_reboot_last") == key:
             return False
@@ -1413,6 +1494,9 @@ class Monitor(threading.Thread):
         with self.lock:
             if self.busy:
                 return f"{self._wan(self.busy['wan']).label} is being reset"
+            running = next((o for o in self.wans if o.bouncing), None)
+            if running:
+                return f"{running.label} is being bounced"
             others = [w for w in self.wans if w.key != wan and self._enabled(w.key)]
             if others and not any(w.healthy for w in others):
                 return "no other line is up (" + ", ".join(f"{w.label} is {w.state}" for w in others) + ")"
@@ -1456,15 +1540,17 @@ class Monitor(threading.Thread):
                                f"wait for it")
             now = self.clock()
             w.bouncing = True
+            slot = None
             if not (self.busy and self.busy.get("pending")):      # nothing running: take the slot as usual
-                prev = self.busy if self.busy and self.busy["wan"] != w.key else None
+                prev = self.busy
                 self._reserve(w, "bounce", now)
                 self.busy["prev"] = prev
+                slot = self.busy
             if prev_note := (self.busy and self.busy["wan"] != w.key and self.busy["what"]):
                 self.events.add("info", w.key, f"Manual bounce of {w.label} goes ahead while "
                                                f"{self._wan(self.busy['wan']).label}'s {prev_note} runs")
         try:
-            return self._bounce(w, reason, now, manual=True)
+            return self._bounce(w, reason, now, manual=True, slot=slot)
         finally:
             with self.lock:
                 w.bouncing = False
@@ -1484,6 +1570,7 @@ class Monitor(threading.Thread):
                              for w in sorted(self.wans, key=lambda w: w.key)], "busy": busy,
                     "first_label": self.wans[0].label if self.wans else "",
                     "last_check": self.last_check, "last_error": self.last_error, "now": now,
+                    "settings_problem": getattr(self.settings, "problem", None),
                     "settings": dict(self.settings.data), "cfg": self.cfg, "gw_version": self.gw_version,
                     "bounce": dict(self.bounce_access, configured=bool(self.bouncer and self.bouncer.configured())),
                     "vpn": dict(self.vpn.as_dict(now), label=self.vpn_label, iface=self.settings.get("vpn_iface"),
@@ -1507,4 +1594,5 @@ class Monitor(threading.Thread):
         return {"on": True, "wan": wan, "label": label, "hour": self._box_hour(),
                 "threshold": int(self.settings.get("box_reboot_latency_ms") or 0), "recent_ms": recent,
                 "last": self.settings.get("box_reboot_last"), "wan_enabled": self._enabled(wan),
+                "automation": bool(self.settings.get("enabled")),
                 "can": bool(self.capture and self.capture.can_reboot(wan))}

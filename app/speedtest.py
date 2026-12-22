@@ -20,6 +20,7 @@ import threading
 import time
 
 from modem import status_metrics
+from store import make_tables
 
 SPEED_KEEP_DAYS = 365
 TIMES_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -98,7 +99,8 @@ class SpeedStore:
     def __init__(self, path, keep_days=SPEED_KEEP_DAYS):
         self.path, self.keep_days = path, keep_days
         self.lock = threading.Lock()
-        with self._db() as db:
+
+        def create(db):
             db.execute("CREATE TABLE IF NOT EXISTS speedtests (ts REAL, wan TEXT, label TEXT, trigger TEXT, "
                        "state TEXT, down_mbps REAL, up_mbps REAL, idle_ms REAL, down_ms REAL, up_ms REAL, "
                        "data_mb REAL, colo TEXT, exit_ip TEXT, error TEXT, link TEXT, carrier TEXT, sim_slot TEXT)")
@@ -108,6 +110,7 @@ class SpeedStore:
                     db.execute(f"ALTER TABLE speedtests ADD COLUMN {name} {kind}")
             db.execute("CREATE INDEX IF NOT EXISTS speedtests_ts ON speedtests (ts)")
             db.execute("DELETE FROM speedtests WHERE ts < ?", (time.time() - keep_days * 86400,))
+        self.problem = make_tables(self, create)
 
     def _db(self):
         return sqlite3.connect(self.path, timeout=10)

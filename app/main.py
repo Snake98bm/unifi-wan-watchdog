@@ -155,10 +155,15 @@ modem_sensors = ModemSensors(os.environ.get("MODEM_SSH_HOST") or config.gateway_
                              os.environ.get("BOUNCE_SSH_KEY", os.path.join(DATA, "ssh", "id_ed25519")),
                              os.path.join(DATA, "ssh", "known_hosts_modem"))
 modem = ModemWatch(modem_store, events, settings, capture=capturer, sensors=modem_sensors)
+for _what in (events.problem, settings.problem, probe_history.problem, modem_store.problem):
+    if _what:
+        events.add("error", None, _what)
 monitor = Monitor(cfg, client, events, settings, capture=capturer, bouncer=bouncer, probe_dir=PROBE_DIR,
                   probe_history=probe_history, modem=modem)
 # Speed tests: run by the probe containers on request, saved with the line's channel widths / sync rates
 speed_store = SpeedStore(os.path.join(DATA, "speed.db"))
+if speed_store.problem:
+    events.add("error", None, speed_store.problem)
 # v3.12: history is keyed by the WAN id; map any rows saved under a WAN's name back to its id (normally none)
 try:
     _moved = migrate_wan_keys([os.path.join(DATA, n) for n in ("events.db", "probes.db", "modem.db", "speed.db")],
@@ -507,6 +512,7 @@ def save_settings(form, partial, source="the web page", changes=None):
         changes.update({k: {"old": old.get(k), "new": v} for k, v in changed.items()})
     if changed:
         settings.set(**changed)
+        settings.problem = None                     # chosen by a person again
         apply_settings()
         parts = []
         for k, v in changed.items():
@@ -1025,18 +1031,22 @@ def speed_schedule():
 
 @app.get("/healthz")
 def healthz():
-    return health(monitor.last_loop, monitor.is_alive(), time.time(), START, cfg["check_interval"])
+    return health(monitor.last_loop, monitor.is_alive(), time.time(), START, cfg["check_interval"],
+                  monitor.last_done or START)
 
 
-def health(last_loop, thread_alive, now, started, interval):
+def health(last_loop, thread_alive, now, started, interval, last_done=None):
     """Healthy = the watch loop is going round. Not being able to read the gateway (it is updating, the network is
-    down) is not unhealthy: the loop is alive and the dashboard says what's wrong. A loop that stopped is."""
+    down) is not unhealthy: the loop is alive and the dashboard says what's wrong. A loop that stopped is,
+    and so is one whose checks all end in an error: then no line is really watched."""
     if now - started <= 120:
         return "ok", 200
     if not thread_alive:
         return "watch loop stopped", 503
     if last_loop is None or now - last_loop > max(interval * 4, 120):
         return "watch loop stuck", 503
+    if last_done is not None and now - last_done > max(interval * 6, 900):
+        return "every check fails (see the event log)", 503
     return "ok", 200
 
 

@@ -26,7 +26,8 @@ class Bouncer:
                "-o", f"UserKnownHostsFile={self.known_hosts}", "-o", "LogLevel=ERROR",
                f"root@{self.host}", " ".join(args)]
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout)
+            # errors="replace": one odd byte in the gateway's log must not lose the whole answer
+            p = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             return 255, f"{e.__class__.__name__}: {e}"
         if p.returncode == 255 and any(s in p.stderr for s in HOST_KEY_CHANGED):

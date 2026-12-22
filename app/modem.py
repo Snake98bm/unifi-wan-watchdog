@@ -29,6 +29,8 @@ import threading
 import time
 from collections import deque
 
+from store import make_tables
+
 # ---------- signal quality (QManager types/modem-status.ts) ----------
 SENTINELS = {"rsrp": {-140, -32768}, "rsrq": {-32768}, "sinr": {-20, -32768}}
 QUALITY = {"rsrp": (-80, -100, -110, -120), "rsrq": (-5, -10, -15, -18), "sinr": (20, 13, 0, -10)}
@@ -128,12 +130,17 @@ class ModemStore:
         self.lock = threading.Lock()
         self.added = 0
         cols = ", ".join(f"{c} REAL" for c in SIG_COLS + BEST_COLS)
-        with self._db() as db:
+
+        def create(db):
             db.execute(f"CREATE TABLE IF NOT EXISTS signal (wan TEXT, ts INTEGER, {cols}, lte_chains INTEGER, "
                        f"nr_chains INTEGER, PRIMARY KEY (wan, ts))")
             db.execute("CREATE TABLE IF NOT EXISTS metrics (wan TEXT, ts REAL, name TEXT, value REAL, "
                        "PRIMARY KEY (wan, name, ts))")
-        self.prune()
+        self.problem = make_tables(self, create)
+        try:
+            self.prune()
+        except (sqlite3.Error, OSError) as e:
+            self.problem = self.problem or f"modem.db can't be used ({e.__class__.__name__}: {e})"
 
     def _db(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -373,7 +380,7 @@ class ModemSensors:
                "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
                "-o", f"UserKnownHostsFile={self.known_hosts}", "-o", "LogLevel=ERROR", f"root@{self.host}", "sensors"]
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout)
+            p = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             return {}, f"{e.__class__.__name__}: {e}"
         vals = parse_sensors(p.stdout)
