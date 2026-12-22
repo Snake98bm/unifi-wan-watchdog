@@ -395,21 +395,21 @@ class MonitorTests(unittest.TestCase):
         log = self.events.recent()
         self.assertEqual([e for e in log if e["level"] == "error"], [])          # no red rows left
         gw_errs = [e for e in log if e["message"].startswith("Can't read the gateway")]
-        self.assertEqual((len(gw_errs), {e["level"] for e in gw_errs}), (5, {"warn"}))
+        self.assertEqual((len(gw_errs), {e["level"] for e in gw_errs}), (4, {"warn"}))   # four different texts, each once
         summary = [e for e in log if "rebooting for a firmware upgrade 5.1.34 -> 5.1.35" in e["message"]]
         self.assertEqual(len(summary), 1)
         self.assertIn("about 12 min", summary[0]["message"])
-        self.assertIn("The 5 error(s)", summary[0]["message"])
+        self.assertIn("The 4 error(s)", summary[0]["message"])
         self.assertIsNone(self.mon._outage)
 
     def test_outage_without_upgrade_stays_error(self):
         self._gateway_outage(3)
         log = self.events.recent()
-        self.assertEqual(len([e for e in log if e["level"] == "error"]), 5)
+        self.assertEqual(len([e for e in log if e["level"] == "error"]), 4)
         self.assertFalse(any("firmware upgrade" in e["message"] for e in log))
         self.gw.version = "5.1.35"                    # a later upgrade with no outage doesn't touch them
         self.mon.check()
-        self.assertEqual(len([e for e in self.events.recent() if e["level"] == "error"]), 5)
+        self.assertEqual(len([e for e in self.events.recent() if e["level"] == "error"]), 4)
 
     def test_bounce_access_checked_at_startup_only(self):
         self.with_bouncer()

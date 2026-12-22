@@ -43,13 +43,21 @@ def is_private(ip):
 
 
 class UniFiError(Exception):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, sent=True):
         super().__init__(message)
+        self.sent = sent           # False = the request certainly never reached the gateway
         self.status = status       # HTTP status if the gateway answered, None for timeouts / connection errors
 
 
 class CertChanged(UniFiError):
     """The gateway shows another certificate than the remembered one: nothing is sent to it."""
+
+    def __init__(self, message):
+        super().__init__(message, sent=False)
+
+
+class MaybeDone(UniFiError):
+    """The gateway may have carried the request out, only its answer is missing or an error."""
 
 
 def normalize_fingerprint(text):
@@ -153,9 +161,11 @@ class UniFi:
                     f"was sent to it. If the gateway's certificate was renewed on purpose, delete {where} (or set "
                     f"the new fingerprint) and restart the watchdog; if not, something else is answering at "
                     f"{self.url}") from e
-            raise UniFiError(f"{method} {path}: {e.__class__.__name__}: {e}") from e
+            raise UniFiError(f"{method} {path}: {e.__class__.__name__}: {e}", sent=False) from e
         except requests.RequestException as e:
-            raise UniFiError(f"{method} {path}: {e.__class__.__name__}: {e}") from e
+            # no connection was made at all: the gateway certainly didn't act
+            sent = not (isinstance(e, requests.exceptions.ConnectTimeout) or "NewConnectionError" in repr(e))
+            raise UniFiError(f"{method} {path}: {e.__class__.__name__}: {e}", sent=sent) from e
         if r.status_code >= 400:
             raise UniFiError(f"{method} {path} -> HTTP {r.status_code}: {r.text[:200]}", status=r.status_code)
         try:
@@ -207,12 +217,17 @@ class UniFi:
                 raise UniFiError(f"gateway {mac} not found in Integration API device list")
         return self._device_ids[mac]
 
+    @staticmethod
+    def _maybe_done(e):
+        """The request reached the gateway (or may have), so it may have acted although the answer is an error."""
+        return e.sent and (e.status is None or (e.status >= 500 and e.status != 501))
+
     def power_cycle(self, mac, port_idx):
         """PoE power-cycle one gateway port. Returns which API did it.
 
         Falls back to the classic API only when the Integration API certainly did NOT act: its site/device
         lookup failed, or it rejected the request (4xx / 501). A timeout or 5xx may mean the port was already
-        cycled, so it is reported instead of cycling a second time."""
+        cycled: MaybeDone is raised instead of cycling a second time."""
         errors = []
         try:
             path = (f"/proxy/network/integration/v1/sites/{self.site_id()}/devices/"
@@ -224,15 +239,17 @@ class UniFi:
                 self._request("POST", path, json={"action": "POWER_CYCLE"})
                 return "Integration API"
             except UniFiError as e:
-                if e.status is None or (e.status >= 500 and e.status != 501):
-                    raise UniFiError(f"Integration API: {e} - the power cycle may have happened, so it was not "
-                                     f"sent again") from e
+                if self._maybe_done(e):
+                    raise MaybeDone(f"Integration API: {e} - the power cycle may have happened, so it was not "
+                                    f"sent again") from e
                 errors.append(f"Integration API: {e}")
         try:
             self._request("POST", f"/proxy/network/api/s/{self.site}/cmd/devmgr",
                           json={"cmd": "power-cycle", "mac": mac, "port_idx": int(port_idx)})
             return "classic API"
         except UniFiError as e:
+            if self._maybe_done(e):
+                raise MaybeDone("; ".join(errors + [f"classic API: {e} - the power cycle may have happened"])) from e
             errors.append(f"classic API: {e}")
         raise UniFiError("; ".join(errors))
 

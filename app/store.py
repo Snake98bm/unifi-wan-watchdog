@@ -6,6 +6,45 @@ import threading
 import time
 
 
+def set_aside(path):
+    """Move a file that can't be read out of the way (settings.json -> settings.json.bad-20261222-101500), so it can
+    still be looked at. Returns the new name, or None when it couldn't be moved."""
+    bad = f"{path}.bad-{time.strftime('%Y%m%d-%H%M%S')}"
+    try:
+        os.replace(path, bad)
+    except OSError:
+        return None
+    for extra in ("-wal", "-shm", "-journal"):       # belong to the damaged database, not to the new one
+        try:
+            os.remove(path + extra)
+        except OSError:
+            pass
+    return bad
+
+
+def make_tables(store, create):
+    """Run create(db) on a store's database. A damaged file is set aside and a new one started; one that can't be
+    opened or written right now is left alone. Never raises: a database must not keep the watchdog from starting.
+    Returns what went wrong (for the log and the dashboard) or None."""
+    try:
+        with store._db() as db:
+            create(db)
+        return None
+    except (sqlite3.Error, OSError) as e:
+        why, damaged = f"{e.__class__.__name__}: {e}", type(e) is sqlite3.DatabaseError
+    name = os.path.basename(store.path)
+    if damaged:
+        bad = set_aside(store.path)
+        if bad:
+            try:
+                with store._db() as db:
+                    create(db)
+                return f"{name} was damaged ({why}); it was set aside as {os.path.basename(bad)} and a new one started"
+            except (sqlite3.Error, OSError) as e:
+                why = f"{e.__class__.__name__}: {e}"
+    return f"{name} can't be used ({why})"
+
+
 class Events:
     """The event log. Writing it must never stop the watchdog: when the database can't be written (disk full,
     file locked), the line still goes to the container log, `failed` counts it and `broken` holds the reason
@@ -18,10 +57,13 @@ class Events:
         self.added = 0
         self.failed = 0           # lines that could not be written to the database
         self.broken = None        # why, while the latest write failed
-        with self._db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, level TEXT, wan TEXT, message TEXT)")
-            db.execute("CREATE INDEX IF NOT EXISTS events_ts ON events (ts)")
+        self.problem = make_tables(self, self._create)      # what was wrong with the file at start, or None
         self.prune()
+
+    @staticmethod
+    def _create(db):
+        db.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, level TEXT, wan TEXT, message TEXT)")
+        db.execute("CREATE INDEX IF NOT EXISTS events_ts ON events (ts)")
 
     def _db(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -85,28 +127,48 @@ class Events:
 
 
 class Probes:
-    """History of the internet probes (one row per probe result per WAN), for the Internet page."""
+    """History of the internet probes (one row per probe result per WAN), for the Internet page. Like the event log,
+    writing it never raises: `broken` holds the reason until a write works again."""
 
     def __init__(self, path, keep_days=30):
         self.path, self.keep_days = path, keep_days
         self.lock = threading.Lock()
         self.added = 0
-        with self._db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS probes (ts REAL, wan TEXT, verdict TEXT, sent INTEGER, "
-                       "recv INTEGER, avg_ms REAL, exit_ip TEXT)")
-            db.execute("CREATE INDEX IF NOT EXISTS probes_ts ON probes (ts)")
+        self.broken = None
+        self.problem = make_tables(self, self._create)
         self.prune()
+
+    @staticmethod
+    def _create(db):
+        db.execute("CREATE TABLE IF NOT EXISTS probes (ts REAL, wan TEXT, verdict TEXT, sent INTEGER, "
+                   "recv INTEGER, avg_ms REAL, exit_ip TEXT)")
+        db.execute("CREATE INDEX IF NOT EXISTS probes_ts ON probes (ts)")
 
     def _db(self):
         return sqlite3.connect(self.path, timeout=10)
 
+    def _failed(self, e):
+        if not self.broken:
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [error] The probe history can't be written "
+                  f"({e.__class__.__name__}: {e}); the watchdog goes on without it", flush=True)
+        self.broken = f"{e.__class__.__name__}: {e}"
+
     def prune(self):
-        with self.lock, self._db() as db:
-            db.execute("DELETE FROM probes WHERE ts < ?", (time.time() - self.keep_days * 86400,))
+        try:
+            with self.lock, self._db() as db:
+                db.execute("DELETE FROM probes WHERE ts < ?", (time.time() - self.keep_days * 86400,))
+        except (sqlite3.Error, OSError) as e:
+            self._failed(e)
 
     def add(self, ts, wan, verdict, sent, recv, avg_ms, exit_ip):
-        with self.lock, self._db() as db:
-            db.execute("INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?, ?)", (ts, wan, verdict, sent, recv, avg_ms, exit_ip))
+        try:
+            with self.lock, self._db() as db:
+                db.execute("INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (ts, wan, verdict, sent, recv, avg_ms, exit_ip))
+        except (sqlite3.Error, OSError) as e:
+            self._failed(e)
+            return
+        self.broken = None
         self.added += 1
         if self.added % 2000 == 0:          # about once a day per WAN at one result every 30 s
             self.prune()
@@ -141,9 +203,21 @@ class Settings:
         self.path = path
         self.lock = threading.Lock()
         self.data = dict(defaults)
+        self.problem = None           # set when the saved settings couldn't be read: the watchdog runs on defaults
         if os.path.exists(path):
-            with open(path) as f:
-                self.data.update(json.load(f))
+            try:
+                with open(path) as f:
+                    saved = json.load(f)
+                if not isinstance(saved, dict):
+                    raise ValueError("not a settings file")
+                self.data.update(saved)
+            except (ValueError, OSError) as e:
+                bad = set_aside(path)
+                self.data["dry_run"] = True       # nothing is reset on settings nobody chose
+                self.problem = (f"The saved settings couldn't be read ({e.__class__.__name__}: {e}), so the watchdog "
+                                f"runs on its default settings with dry run ON. "
+                                + (f"The old file is kept as {os.path.basename(bad)}. " if bad else "")
+                                + "Check the Settings page and save it")
 
     def get(self, key):
         return self.data.get(key)
@@ -154,6 +228,8 @@ class Settings:
             tmp = self.path + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(self.data, f)
+                f.flush()
+                os.fsync(f.fileno())          # or a power cut just after can leave an empty file
             os.replace(tmp, self.path)
 
 
