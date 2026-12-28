@@ -986,7 +986,7 @@ class Monitor(threading.Thread):
         due = []
         for w in self.wans:  # self.wans is already in priority order (AT&T first)
             if not self._enabled(w.key):
-                w.note = "not managed (disabled on the Settings page)"
+                w.note = ""             # the page already shows "not managed" at the top of its card
                 continue
             if w.bouncing:
                 w.note = "manual port bounce running"

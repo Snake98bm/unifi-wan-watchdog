@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% set auto_refresh = 15 %}
 {% block body %}
+{% set names = {"vpn": s.vpn.label} %}{% for w in s.wans %}{% set _ = names.update({w.key: w.label}) %}{% endfor %}
 <div class="card">
   <h2>Event log</h2>
   <form method="get" style="margin-bottom: 10px;">
@@ -15,9 +16,9 @@
     </select>
   </form>
   <div class="table-wrap"><table>
-    <tr><th>Time</th><th>Level</th><th>Message</th></tr>
-    {% for e in log %}<tr><td class="ts">{{ e.ts|when }}</td><td class="lvl-{{ e.level }}">{{ e.level }}</td><td>{{ e.message }}</td></tr>
-    {% else %}<tr><td colspan="3" class="muted">No events.</td></tr>{% endfor %}
+    <tr><th>Time</th><th>WAN</th><th>Level</th><th>Message</th></tr>
+    {% for e in log %}<tr><td class="ts edge {{ e.wan or "" }}">{{ e.ts|when }}</td><td>{% if e.wan %}<span class="wan-tag {{ e.wan }}">{{ names.get(e.wan, e.wan) }}</span>{% endif %}</td><td class="lvl-{{ e.level }}">{{ e.level }}</td><td>{{ e.message }}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">No events.</td></tr>{% endfor %}
   </table></div>
 </div>
 {% endblock %}

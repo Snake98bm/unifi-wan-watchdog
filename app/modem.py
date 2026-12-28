@@ -29,6 +29,7 @@ import threading
 import time
 from collections import deque
 
+from config import show_temp
 from store import make_tables
 
 # ---------- signal quality (QManager types/modem-status.ts) ----------
@@ -322,6 +323,12 @@ def _dig(data, dotted):
     return cur
 
 
+def tidy_status(data):
+    """The status without sections of an unexpected type (another modem or firmware), so the pages can rely on them."""
+    return {k: v for k, v in data.items()
+            if isinstance(v, dict) or k not in ("network", "device", "lte", "nr", "signal_per_antenna")}
+
+
 def status_metrics(data):
     """QManager fetch_data.sh (JSON, or its flattened saved table) -> {metric: value}."""
     spa = {f"{r}_{m}": _dig(data, f"signal_per_antenna.{r}_{m}") for r, _ in RATS for m in METRICS}
@@ -499,6 +506,7 @@ class ModemWatch:
         return 0, err
 
     def ingest_status(self, wan, ts, data):
+        data = tidy_status(data)
         with self.lock:
             self.status[wan] = {"ts": ts, "data": data}
         m = status_metrics(data)
@@ -535,7 +543,7 @@ class ModemWatch:
                     self.store.add_signal(wan, [dict(spa, ts=int(ts))])     # one antenna reading per save
                 with self.lock:
                     if ts > (self.status.get(wan) or {}).get("ts", 0):
-                        self.status[wan] = {"ts": ts, "data": status}
+                        self.status[wan] = {"ts": ts, "data": tidy_status(status)}
             if check:
                 self.check(wan, ts, m)
             return m
@@ -566,6 +574,11 @@ class ModemWatch:
         self._check_heat(wan, ts)
         self._check_slow(wan, ts, m)
 
+    def _t(self, celsius):
+        """A temperature for a log line, in the unit chosen on the Settings page."""
+        unit = "C" if self._s("temp_unit", "F") == "C" else "F"
+        return f"{show_temp(celsius, unit):.0f} °{unit}"
+
     def _check_heat(self, wan, ts):
         temp, src = self.temperature(wan, ts)
         if temp is None:
@@ -584,14 +597,14 @@ class ModemWatch:
             return
         self.heat[wan] = new
         if new == "alert":
-            self.events.add("error", wan, f"Modem is VERY HOT: {temp:.0f} °C ({src}), at or above the {alert} °C "
-                                          f"alert limit - Quectel's normal range ends near 75 °C")
+            self.events.add("error", wan, f"Modem is VERY HOT: {self._t(temp)} ({src}), at or above the {self._t(alert)} "
+                                          f"alert limit - Quectel's normal range ends near {self._t(75)}")
         elif new == "warn" and old == "ok":
-            self.events.add("warn", wan, f"Modem is hot: {temp:.0f} °C ({src}), at or above the {warn} °C warning")
+            self.events.add("warn", wan, f"Modem is hot: {self._t(temp)} ({src}), at or above the {self._t(warn)} warning")
         elif new == "warn":
-            self.events.add("info", wan, f"Modem cooled to {temp:.0f} °C, below the {alert} °C alert limit")
+            self.events.add("info", wan, f"Modem cooled to {self._t(temp)}, below the {self._t(alert)} alert limit")
         else:
-            self.events.add("info", wan, f"Modem temperature back to normal: {temp:.0f} °C")
+            self.events.add("info", wan, f"Modem temperature back to normal: {self._t(temp)}")
 
     def baseline(self, wan, now):
         """Usual (most common) chains and carriers over the last 7 days while the modem was below modem_hot_c."""
@@ -609,7 +622,7 @@ class ModemWatch:
         return out
 
     def _check_slow(self, wan, ts, m):
-        if "temp" not in m:
+        if m.get("temp") is None:             # e.g. another modem's status without this field
             return
         st = self.slow.setdefault(wan, {"active": False, "streak": 0, "text": ""})
         hot = int(self._s("modem_hot_c", 60))
@@ -622,11 +635,11 @@ class ModemWatch:
         st["streak"] = st["streak"] + 1 if lost else 0
         if lost and st["streak"] >= 2 and not st["active"]:
             st["active"] = True
-            st["text"] = f"Modem may be slowing down from heat: {m['temp']:.0f} °C and " + ", ".join(lost)
+            st["text"] = f"Modem may be slowing down from heat: {self._t(m['temp'])} and " + ", ".join(lost)
             self.events.add("warn", wan, st["text"])
         elif not lost and st["active"]:
             st["active"], st["text"] = False, ""
-            self.events.add("info", wan, f"Modem back to its usual antennas and carriers ({m['temp']:.0f} °C)")
+            self.events.add("info", wan, f"Modem back to its usual antennas and carriers ({self._t(m['temp'])})")
 
     def poe_sample(self, wan, label, port_no, ts, poe):
         """Called by the monitor every check with poe_numbers(port)."""

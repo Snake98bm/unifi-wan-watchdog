@@ -183,11 +183,11 @@ class WatchTests(unittest.TestCase):
         self.status(73)
         self.status(66)
         m = self.msgs()
-        self.assertTrue(any("Modem is hot: 71" in x for x in m))
-        self.assertTrue(any("VERY HOT: 76" in x for x in m))
-        self.assertTrue(any("cooled to 73" in x for x in m))
-        self.assertTrue(any("back to normal: 66" in x for x in m))
-        self.assertEqual(self.events.recent(100, level="error")[0]["message"][:22], "Modem is VERY HOT: 76 ")
+        self.assertTrue(any("Modem is hot: 160" in x for x in m))
+        self.assertTrue(any("VERY HOT: 169" in x for x in m))
+        self.assertTrue(any("cooled to 163" in x for x in m))
+        self.assertTrue(any("back to normal: 151" in x for x in m))
+        self.assertEqual(self.events.recent(100, level="error")[0]["message"][:23], "Modem is VERY HOT: 169 ")
 
     def test_small_dip_below_warn_does_not_clear(self):
         self.status(71)
@@ -209,7 +209,7 @@ class WatchTests(unittest.TestCase):
         self.status(64, details="B66: 20 MHz + N77: 60 MHz")
         self.assertFalse(any("slowing" in x for x in self.msgs()))
         self.status(65, details="B66: 20 MHz + N77: 60 MHz")
-        self.assertTrue(any("slowing down from heat: 65 °C and carriers 2 (usually 3)" in x for x in self.msgs()))
+        self.assertTrue(any("slowing down from heat: 149 °F and carriers 2 (usually 3)" in x for x in self.msgs()))
         self.status(64)
         self.assertTrue(any("back to its usual" in x for x in self.msgs()))
 

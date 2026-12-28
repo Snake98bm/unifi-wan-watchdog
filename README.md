@@ -63,6 +63,7 @@ why the line went down.
     (`fetch_signal_history.sh`, from its RAM, no extra AT commands), so about one reading every 10-15 s is kept
     45 days in `modem.db`. Numbers from the saves already on disk are read at start, so the charts reach back
     right away.
+  - **Temperatures** show in °F, or °C (Settings, General); they are stored, and the limits set, in °C.
   - **Heat:** a warning (70 °C) and an alert (75 °C) on the modem's card and in the log; and, at 60 °C or more,
     "may be slowing down from heat" when fewer antennas or carriers report than the modem's usual count when cool.
   - **PoE draw** of the modem's port every check: charted, and a step of 0.5 W or more for 5 minutes is logged
@@ -72,13 +73,15 @@ why the line went down.
   - **The modem's own sensors (optional):** case, board and amplifier temperatures and its supply rail, read over
     SSH with each save, see below.
 - **Speed tests (scheduled):** at 01:30, 04:30 and 19:00 by default (Settings, Speed test), each WAN in turn
+  (also one the watchdog doesn't manage)
   runs a speed test **in its own probe container**, so it really goes out through that WAN: Cloudflare's speed
   test (`speed.cloudflare.com`, looked up over DNS-over-HTTPS at 1.1.1.1), idle ping, then 10 s download and 10 s
   upload over 6 connections (the first 2 s left out), with ping under load. While the download runs the watchdog
   notes the line: for the QManager modem the network type, the carriers with their **channel widths** (e.g.
   `B66: 20 MHz + N77: 100 MHz`), total MHz, signal and temperature; for the AT&T box the latest DSL sync rates.
   Cellular rows also keep the **provider** (QManager's carrier, e.g. T-Mobile, and SIM slot), shown on the page.
-  The **Speed tests** page lists every result (Mbps per MHz, or % of DSL sync) and averages them **per carrier
+  The **Speed tests** page graphs download, upload and latency per WAN over the chosen period, lists every result
+  (Mbps per MHz, or % of DSL sync) and averages them **per carrier
   setup**, so speed can be matched to channel width. Results are kept a year in `speed.db`. A WAN that is down,
   being reset, or whose probe isn't answering is skipped (and listed as skipped); the probe's normal results during
   a test are left out of the latency history. "Run now" on the page tests all WANs or one. Data used is about
@@ -92,7 +95,7 @@ why the line went down.
    (on the gateway itself, not unifi.ui.com).
 2. **Build the image** on the Docker host:
    ```sh
-   docker build -t local/wan-watchdog:3.15 .
+   docker build -t local/wan-watchdog:3.16 .
    ```
 3. **Data folder and SSH key** for the port bounce:
    ```sh
@@ -177,7 +180,7 @@ container log and the watchdog keeps working.
 ## Tests
 
 ```sh
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.15 tests/test_monitor.py
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.16 tests/test_monitor.py
 ```
 (also `test_modem`, `test_probe`, `test_speedtest`, `test_vpn`, `test_config`, `test_capture`, `test_pages`, `test_atparse`,
 `test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`, `test_review_313`), or all at once with

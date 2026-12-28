@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block body %}
+{% set look = "att" if wan == "wan2" else "cell" %}
 <style>
 /* AT&T box look (colours from its baseINID.css / INID.css) */
 .att { background: #fff; color: #191919; border: 1px solid #ccc; border-radius: 6px; padding: 12px 16px; overflow-x: auto; }
@@ -15,15 +16,23 @@
 .att table.grid tr.special td { background: #d2d2d2; }
 .att table.grid td.heading { font-weight: bold; text-align: left; }
 .att table.grid td.left, .att table.grid th.left { text-align: left; }
+/* the cellular modem (WAN 1): its own look, following the light / dark theme */
+.cell { background: var(--card); color: var(--text); border: 1px solid var(--border); border-top: 3px solid var(--wan1); border-radius: 12px; padding: 12px 16px; overflow-x: auto; }
+.cell h1, .cell h2, .cell h3 { color: var(--text); font-size: 16px; margin: 16px 0 8px; padding-left: 9px; border-left: 3px solid var(--wan1); display: block; }
+.cell table { margin-bottom: 14px; }
+.cell table th { color: var(--text); font-weight: 600; background: color-mix(in srgb, var(--wan1) 22%, var(--card)); border-bottom: 1px solid var(--wan1); }
+.cell table tr:nth-child(even) td { background: var(--soft); }
+.cell table td.heading { font-weight: 600; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-bottom: 12px; }
 .toolbar select, .toolbar input { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
 .tabs a { padding: 4px 12px; border-radius: 999px; border: 1px solid var(--border); text-decoration: none; color: var(--text); }
 .tabs a.on { background: #0568ae; border-color: #0568ae; color: #fff; }
+.look-cell .tabs a.on { background: #c2410c; border-color: #c2410c; }
 </style>
 
-<div class="card">
-  <h2>Modem logs</h2>
+<div class="card look-{{ look }}">
+  <h2>Modem logs{% if view != "none" %}{% for w in wans if w.key == wan %} <span class="wan-tag {{ w.key }}">{{ w.label }}</span>{% endfor %}{% endif %}</h2>
   {% if view == "none" %}
   <p class="muted">No modem pages are configured (a WAN's "modem pages to save" on the Settings page).</p>
   {% else %}
@@ -68,11 +77,11 @@
 </div>
 
 {% if view == "one" and body %}
-<div class="att" style="margin-top: 16px;">{{ body|safe }}</div>
+<div class="{{ look }}" style="margin-top: 16px;">{{ body|safe }}</div>
 {% endif %}
 
 {% if view == "combined" and page %}
-<div class="att" style="margin-top: 16px;">
+<div class="{{ look }}" style="margin-top: 16px;">
   {% if log %}
     <h2>{{ page }}: {{ log[1]|length }} unique entries, last {{ days }} days</h2>
     <table class="grid">
@@ -80,7 +89,7 @@
       {% for r in log[1] %}<tr class="{{ loop.cycle('b', 'a') }}">{% for c in r %}<td>{{ c }}</td>{% endfor %}</tr>{% endfor %}
     </table>
   {% elif sections %}
-    <p style="color:#5d6875;">One column per day (the last capture of that day), oldest on the left.</p>
+    <p{% if look == "att" %} style="color:#5d6875;"{% else %} class="muted"{% endif %}>One column per day (the last capture of that day), oldest on the left.</p>
     {% for sec in sections %}
     <h2>{{ sec.title }}</h2>
     <table class="grid">

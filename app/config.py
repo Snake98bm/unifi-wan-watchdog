@@ -20,6 +20,7 @@ QUECTEL_AT_URL = QM + "at_cmd/send_command.sh"
 TOOLKIT_PAGES = ["https://{QUECTEL_GATEWAY}/cgi-bin/get_uptime", "https://{QUECTEL_GATEWAY}/cgi-bin/get_watchcat_status"]
 # why it dropped: last disconnect reason, LTE/5G registration (+ reject cause), data session state and details
 CAUSE_AT = ("AT+CEER", "AT+CEREG?", "AT+C5GREG?", "AT+CGACT?", "AT+CGCONTRDP")
+TEMP_UNITS = {"F": "Fahrenheit (°F)", "C": "Celsius (°C)"}
 SCHEDULES = {"hourly": "Hourly (on the hour)", "daily": "Daily (23:55)", "off": "Off"}
 
 # key: (group, label, kind, default, min, max, help)
@@ -47,7 +48,7 @@ FIELDS = {
                     "counts as offline even when its link and IP look fine, and is reset after the same 'Down "
                     "for' time. Off = probes are only shown and logged."),
     "speedtest_enabled": ("Speed test", "Run scheduled speed tests", "bool", True, None, None,
-                          "Each WAN in turn, through its own internet probe container, against Cloudflare's speed test "
+                          "Each WAN in turn (managed or not), through its own internet probe container, against Cloudflare's speed test "
                           "(speed.cloudflare.com). The result is saved with the line at that moment: carriers and channel "
                           "widths for the cellular modem, sync rates for DSL (Speed tests page). Run now works even "
                           "when this is off."),
@@ -82,6 +83,8 @@ FIELDS = {
                               "reading it this often keeps all of them for the Signal page (45 days). Each read also "
                               "saves its status (temperature, carriers). It's a read from RAM, not extra AT commands. "
                               "0 = off (only the hourly saved pages)."),
+    "temp_unit": ("General", "Show temperatures in", "tempunit", "F", None, None,
+                  "On every page and in new log lines. Readings are stored, and the limits under Modem set, in °C."),
     "modem_temp_warn": ("Modem", "Warn at (°C)", "int", 70, 40, 100,
                         "Modem temperature (the higher of QManager's reading and the CPU sensor) for a warning on "
                         "its card and in the log."),
@@ -174,6 +177,11 @@ WEB_URL_RE = re.compile(r"^https?://[^\s/]+(/\S*)?$")
 MAX_BAN_URLS = 4
 
 
+def show_temp(celsius, unit):
+    """A stored °C reading as the number to show, in the chosen unit."""
+    return celsius * 9 / 5 + 32 if unit == "F" else celsius
+
+
 def _from_env(key, kind):
     if key in ("enabled", "dry_run"):
         name = "AUTOMATION" if key == "enabled" else "DRY_RUN"
@@ -241,6 +249,11 @@ def validate(form, partial=True):
         elif kind == "wan":
             if raw not in WAN_KEYS:
                 errors.append(f"{label}: unknown WAN")
+                continue
+            clean[key] = raw
+        elif kind == "tempunit":
+            if raw not in TEMP_UNITS:
+                errors.append(f"{label}: must be F or C")
                 continue
             clean[key] = raw
         elif kind == "schedule":

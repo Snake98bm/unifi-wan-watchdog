@@ -1,6 +1,9 @@
-/* Tiny SVG line charts for the Signal & health page (no libraries, works offline).
+/* Tiny SVG line charts for the Signal & health and Speed tests pages (no libraries, works offline).
    wwChart(el, {series: [{label, color, points: [[ts, value], ...]}], unit, limits: [{y, label, color}]})
-   Lines connect unless readings are more than 2.5 h apart (a real hole); hovering shows every series at that time. */
+   Lines connect unless readings are more than 2.5 h apart (a real hole); hovering shows every series at that time.
+   For readings taken a few times a day: gap = seconds without a reading that break a line, near = hovering snaps to
+   the nearest reading and lists the series read within this many seconds of it, dots = mark every reading,
+   zero = the axis starts at 0, avg = the legend shows the average instead of the latest value. */
 (function () {
   var NS = "http://www.w3.org/2000/svg";
   function mk(tag, attrs, parent) {
@@ -24,6 +27,10 @@
   }
   function fmtVal(v) { return Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 10) / 10; }
 
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; });
+  }
+
   function draw(el, opt) {
     el.innerHTML = "";
     var series = (opt.series || []).filter(function (s) { return s.points && s.points.length; });
@@ -42,13 +49,14 @@
     (opt.limits || []).forEach(function (l) { if (l.y <= v1 + (v1 - v0) * 0.6 + 3) { v0 = Math.min(v0, l.y); v1 = Math.max(v1, l.y); } });
     if (opt.from) t0 = Math.min(t0, opt.from);       // the axis spans the chosen range, not just the data
     if (opt.to) t1 = Math.max(t1, opt.to);
+    if (opt.zero) { v0 = Math.min(v0, 0); v1 = Math.max(v1, 0); }
     if (v0 === v1) { v0 -= 1; v1 += 1; }
     var ys = niceStep(v1 - v0, 4); v0 = Math.floor(v0 / ys) * ys; v1 = Math.ceil(v1 / ys) * ys;
     if (t0 === t1) { t0 -= 60; t1 += 60; }
     if (!isFinite(step)) step = (t1 - t0);
     // a line breaks only at a real hole: more than 2.5 h without a reading (hourly saves are 1 h apart), or
     // 3.5x the usual spacing when the data is sparser than that
-    var gap = Math.max(step * 3.5, 9000);
+    var gap = opt.gap || Math.max(step * 3.5, 9000);
     var X = function (t) { return L + (t - t0) / (t1 - t0) * (W - L - R); };
     var Y = function (v) { return T + (v1 - v) / (v1 - v0) * (H - T - B); };
     var svg = mk("svg", {viewBox: "0 0 " + W + " " + H, width: "100%", height: H, role: "img",
@@ -79,7 +87,7 @@
         var gapBefore = prev === null || p[0] - prev > gap;
         var gapAfter = i === pts.length - 1 || pts[i + 1][0] - p[0] > gap;
         d += (gapBefore ? "M" : "L") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1) + " ";
-        if (gapBefore && gapAfter) mk("circle", {cx: X(p[0]), cy: Y(p[1]), r: 2.4, fill: s.color}, svg);   // lone point
+        if (opt.dots || gapBefore && gapAfter) mk("circle", {cx: X(p[0]), cy: Y(p[1]), r: 2.4, fill: s.color}, svg);   // lone point
         prev = p[0];
       });
       mk("path", {d: d, fill: "none", stroke: s.color, "stroke-width": 1.7, "stroke-linejoin": "round"}, svg);
@@ -89,8 +97,9 @@
     leg.style.cssText = "display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;margin-top:6px;color:var(--muted)";
     series.forEach(function (s) {
       var last = s.points[s.points.length - 1][1];
+      if (opt.avg) last = s.points.reduce(function (sum, p) { return sum + p[1]; }, 0) / s.points.length;
       leg.insertAdjacentHTML("beforeend", '<span><span style="display:inline-block;width:10px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px;background:' +
-        s.color + '"></span>' + s.label + ' <b style="color:var(--text)">' + fmtVal(last) + (opt.unit ? " " + opt.unit : "") + "</b></span>");
+        s.color + '"></span>' + esc(s.label) + (opt.avg ? " avg" : "") + ' <b style="color:var(--text)">' + fmtVal(last) + (opt.unit ? " " + opt.unit : "") + "</b></span>");
     });
     el.appendChild(leg);
     // hover
@@ -102,13 +111,20 @@
     svg.addEventListener("mousemove", function (e) {
       var r = svg.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width;
       if (x < L || x > W - R) { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; return; }
-      var t = t0 + (x - L) / (W - L - R) * (t1 - t0), rows = [], at = null;
+      var t = t0 + (x - L) / (W - L - R) * (t1 - t0), rows = [], at = null, reach = gap / 2;
+      if (opt.near) {
+        var hit = null;
+        series.forEach(function (s) {
+          s.points.forEach(function (p) { if (hit === null || Math.abs(p[0] - t) < Math.abs(hit - t)) hit = p[0]; });
+        });
+        t = hit; reach = opt.near;
+      }
       series.forEach(function (s) {
         var best = null;
         s.points.forEach(function (p) { if (best === null || Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p; });
-        if (best && Math.abs(best[0] - t) <= gap / 2) {
+        if (best && Math.abs(best[0] - t) <= reach) {
           at = at || best[0];
-          rows.push('<span style="color:' + s.color + '">&#9679;</span> ' + s.label + ": <b>" + fmtVal(best[1]) + (opt.unit ? " " + opt.unit : "") + "</b>");
+          rows.push('<span style="color:' + s.color + '">&#9679;</span> ' + esc(s.label) + ": <b>" + fmtVal(best[1]) + (opt.unit ? " " + opt.unit : "") + "</b>");
         }
       });
       if (!rows.length) { tip.style.display = "none"; return; }

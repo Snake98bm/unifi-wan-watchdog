@@ -285,8 +285,7 @@ class TesterTests(unittest.TestCase):
     def test_provider_read_failure_never_fails_the_test(self):
         self.t.modem = FakeModem(broken=True)
         self.results = {"wan1": self.done(300.0, 30.0)}
-        self.settings.set(wan2_enabled=False)
-        self.assertTrue(self.t.start("test")[0])
+        self.assertTrue(self.t.start("test", only="wan1")[0])
         self.t.thread.join(10)
         (row,) = self.store.recent(0)
         self.assertEqual((row["state"], row["down_mbps"], row["carrier"]), ("done", 300.0, None))
@@ -300,9 +299,9 @@ class TesterTests(unittest.TestCase):
         self.assertEqual(self.modem.samples, 1)                  # too old: read again
         self.assertEqual(self.t._provider("wan2"), (None, None))
 
-    def test_disabled_wan_not_tested_and_one_at_a_time(self):
-        self.settings.set(wan2_enabled=False)
-        self.assertEqual([k for k, _ in self.t.targets()], ["wan1"])
+    def test_unmanaged_wan_is_tested_and_one_at_a_time(self):
+        self.settings.set(wan2_enabled=False)                # not managed: no resets or alerts, but still measured
+        self.assertEqual([k for k, _ in self.t.targets()], ["wan1", "wan2"])
         self.t.sleep = lambda s: time.sleep(0.05)            # keep the first run going
         self.assertTrue(self.t.start("a")[0])
         self.assertEqual(self.t.start("b"), (False, "a speed test is already running"))

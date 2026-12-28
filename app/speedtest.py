@@ -168,6 +168,29 @@ def by_setup(rows, labels=None):
     return sorted(out, key=lambda g: (g["wan"], -g["tests"]))
 
 
+CHARTS = (("Download", "Mbps", lambda r: r["down_mbps"]), ("Upload", "Mbps", lambda r: r["up_mbps"]),
+          ("Idle latency", "ms", lambda r: r["idle_ms"]),
+          ("Loaded latency", "ms", lambda r: max((v for v in (r["down_ms"], r["up_ms"]) if v is not None), default=None)))
+
+
+def chart_data(rows, labels=None):
+    """Finished tests as lines for the page's graphs, one per WAN (and the VPN), oldest point first:
+    [{"title", "unit", "series": [{"wan", "label", "points": [[ts, value], ...]}]}]. rows are newest first, so the
+    first label seen is the latest one; labels ({wan: current name}) wins, as in by_setup. Loaded latency is the
+    higher of the two readings (during the download, during the upload)."""
+    done = [r for r in rows if r["state"] == "done"]
+    names = {}
+    for r in done:
+        names.setdefault(r["wan"], (labels or {}).get(r["wan"]) or r["label"] or r["wan"])
+    out = []
+    for title, unit, value in CHARTS:
+        series = [{"wan": wan, "label": names[wan],
+                   "points": [[round(r["ts"]), value(r)] for r in reversed(done)
+                              if r["wan"] == wan and value(r) is not None]} for wan in sorted(names)]
+        out.append({"title": title, "unit": unit, "series": [s for s in series if s["points"]]})
+    return out
+
+
 class SpeedTester:
     """Runs the tests (one WAN at a time, in a thread) and keeps the schedule."""
 
@@ -210,9 +233,9 @@ class SpeedTester:
 
     # ----- running -----
     def targets(self):
-        """[(key, label)] to test: the enabled WANs (WAN 1 first), then the VPN when chosen and watched."""
-        out = [(w.key, w.label) for w in sorted(self.monitor.wans, key=lambda w: w.key)
-               if self.monitor._enabled(w.key)]
+        """[(key, label)] to test: every WAN (WAN 1 first), also one the watchdog doesn't manage (a test only
+        measures, it never resets), then the VPN when chosen and watched."""
+        out = [(w.key, w.label) for w in sorted(self.monitor.wans, key=lambda w: w.key)]
         if self.settings.get("speedtest_vpn") and self.settings.get("vpn_check"):
             out.append(("vpn", self.monitor.vpn_label))
         return out
@@ -229,7 +252,7 @@ class SpeedTester:
                 return False, "a speed test is already running"
             targets = [t for t in self.targets() if only is None or t[0] == only]
             if not targets:
-                return False, "nothing to test (WANs turned off?)"
+                return False, "nothing to test"
             self.status = {"trigger": trigger, "since": self.clock(), "queue": [lbl for _, lbl in targets],
                            "wan": None, "label": None, "phase": "starting"}
             self.thread = threading.Thread(target=self._run_all, args=(targets, trigger), daemon=True,

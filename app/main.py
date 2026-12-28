@@ -27,7 +27,7 @@ from bounce import Bouncer
 from capture import Capturer, schedule_slot
 from modem import SSH_SENSORS, ModemSensors, ModemStore, ModemWatch
 from monitor import Monitor
-from speedtest import SpeedStore, SpeedTester, by_setup, link_text
+from speedtest import SpeedStore, SpeedTester, by_setup, chart_data, link_text
 from store import migrate_wan_keys, wan_label_map, Events, Probes, Settings
 from unifi import UniFi, UniFiError
 from version import VERSION
@@ -203,6 +203,20 @@ failed_tokens = {}  # ip -> [timestamps] of bad API tokens
 @app.template_filter("when")
 def fmt_when(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "never"
+
+
+@app.template_filter("deg")
+def fmt_deg(celsius):
+    """A stored °C reading as a whole number in the unit chosen on the Settings page (its name is tunit)."""
+    try:
+        return f"{config.show_temp(float(celsius), settings.get('temp_unit')):.0f}"
+    except (TypeError, ValueError):
+        return "–"
+
+
+@app.context_processor
+def temp_unit():
+    return {"tunit": "°C" if settings.get("temp_unit") == "C" else "°F"}
 
 
 @app.template_filter("dur")
@@ -583,7 +597,7 @@ def all_settings():
 def settings_page(values=None, new_token=None):
     values = settings.data if values is None else values
     return render_template("settings.html", s=monitor.snapshot(), values=values, fields=config.FIELDS,
-                           groups=config.GROUPS, schedules=config.SCHEDULES,
+                           groups=config.GROUPS, schedules=config.SCHEDULES, temp_units=config.TEMP_UNITS,
                            wan_names={k: settings.data[f"{k}_label"] for k in config.WAN_KEYS},
                            defaults={k: f[3] for k, f in config.FIELDS.items()},
                            codes={k: bool(v) or k in capture_auth() for k, v in capture_codes().items()},
@@ -835,13 +849,17 @@ def speed_page():
     except ValueError:
         days = 30
     days = max(1, min(days, speed_store.keep_days))
-    rows = speed_store.recent(time.time() - days * 86400)
+    now = time.time()
+    tests = speed_store.recent(now - days * 86400, limit=20000)      # the graphs cover the whole period
+    rows = tests[:1000]                                              # the table shows the newest
+    labels = {w.key: w.label for w in monitor.wans}
     for r in rows:
         r["link_text"] = link_text(r.get("link"))
         link = r.get("link") or {}
         r["per_mhz"] = round(r["down_mbps"] / link["total_mhz"], 2)             if r["down_mbps"] and link.get("kind") == "cell" and link.get("total_mhz") else None
         r["of_sync"] = round(100 * r["down_mbps"] * 1000 / link["sync_down"])             if r["down_mbps"] and link.get("kind") == "dsl" and link.get("sync_down") else None
-    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, {w.key: w.label for w in monitor.wans}), days=days,
+    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, labels), days=days,
+                           charts=chart_data(tests, labels), chart_from=round(now - days * 86400), chart_to=round(now),
                            running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
                            targets=speed.targets())
 
@@ -853,7 +871,7 @@ def speed_run():
     if is_api():
         keys = [k for k, _ in speed.targets() if only is None or k == only]
         if not keys:
-            return jsonify(ok=False, error="nothing to test (unknown WAN, or it's turned off)"), 400
+            return jsonify(ok=False, error="nothing to test (unknown WAN, or a VPN that isn't tested)"), 400
         waits = {k: api_limits.check(f"speed:{k}", API_SPEED_EVERY) for k in keys}
         if any(waits.values()):
             for k, w in waits.items():          # give back the slots of the WANs that weren't refused

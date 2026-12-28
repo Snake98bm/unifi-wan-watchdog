@@ -99,7 +99,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(d["temp"][0][3], 61)
         self.assertEqual(self.c.get("/api/modem/wan1/signal").get_json()["lte_rsrp"][0][1], -71)
         self.assertEqual(self.c.get("/api/modem/wan9/signal").status_code, 404)
-        self.assertIn("66", self.c.get("/").get_data(as_text=True))    # CPU 66 °C on the Verizon card
+        self.assertIn("151 <small>°F", self.c.get("/").get_data(as_text=True))    # CPU 66 °C on the Verizon card
         self.assertEqual(self.c.get("/static/chart.js").status_code, 200)
 
     def test_bad_days_value_does_not_crash(self):
