@@ -293,7 +293,7 @@ class SpeedTester:
             w = next((w for w in m.wans if w.key == key), None)
             if w is None:
                 return "unknown WAN"
-            if not w.healthy:
+            if w.state not in ("up", "private"):       # behind the modem's own NAT it can still be measured
                 return f"WAN is {w.state}"
             if w.probe_verdict not in ("ok", "off"):
                 return f"its internet probe isn't OK ({w.probe_verdict})"

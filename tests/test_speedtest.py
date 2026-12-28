@@ -282,6 +282,12 @@ class TesterTests(unittest.TestCase):
         self.assertEqual(rows["wan1"]["carrier"], "T-Mobile")      # noted even though the test never ran
         self.assertIsNone(rows["wan2"]["carrier"])
 
+    def test_wan_behind_the_modems_nat_is_tested(self):
+        self.gw.wan["wan1"] = {"up": True, "ip": "192.168.226.197"}
+        self.mon.check()
+        self.assertEqual(self.mon._wan("wan1").state, "private")
+        self.assertIsNone(self.t._skip_reason("wan1"))
+
     def test_provider_read_failure_never_fails_the_test(self):
         self.t.modem = FakeModem(broken=True)
         self.results = {"wan1": self.done(300.0, 30.0)}
