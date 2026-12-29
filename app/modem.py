@@ -281,7 +281,8 @@ def capture_metrics(pages):
     for key, body in pages.items():
         vals = table_values(body)
         if "QTEMP" in key:
-            m["cpu_temp"] = _num(vals.get("cpuss-0-usr"))
+            cpu = _num(vals.get("cpuss-0-usr") or vals.get("cpuss-0"))      # RM520, RM551
+            m["cpu_temp"] = cpu if cpu is not None and cpu > -50 else None    # -273 = no such sensor
             m["ambient_temp"] = _num(vals.get("modem-ambient-usr"))
             pa = [_num(vals.get(k)) for k in ("modem-lte-sub6-pa1", "modem-lte-sub6-pa2")]
             pa = [x for x in pa if x is not None and -50 < x < 150]
@@ -343,7 +344,7 @@ def status_metrics(data):
 
 
 # ---------- the modem's own sensors over SSH (read-only forced command, see modem/install-sensors-key.sh) ----------
-# sysfs name -> (metric, label, scale): temps are in m°C, the supply rail in µV
+# sysfs name -> (metric, label, scale): temps are in m°C, the supply rail in µV. pmx65 = RM520N, pmx75 = RM551E
 SSH_SENSORS = {"pmx65_mdm_case_therm": ("case_temp", "Case", 1000),
                "pmx65_ambient_therm": ("board_temp", "Board", 1000),
                "pmk8350_xo_therm": ("xo_temp", "Crystal", 1000),
@@ -351,7 +352,15 @@ SSH_SENSORS = {"pmx65_mdm_case_therm": ("case_temp", "Case", 1000),
                "pmx65_die_temp": ("pmx_temp", "Modem power chip", 1000),
                "pmx65_pa_therm1": ("pa1_temp", "Amplifier 1", 1000),
                "pmx65_pa_therm2": ("pa2_temp", "Amplifier 2", 1000),
-               "vph_pwr": ("vph_mv", "Supply rail (mV)", 1000)}
+               "vph_pwr": ("vph_mv", "Supply rail (mV)", 1000),
+               "pmx75_sdx_case_therm": ("case_temp", "Case", 1000),
+               "pmx75_ambient_therm": ("board_temp", "Board", 1000),
+               "pmk8550_xo_therm": ("xo_temp", "Crystal", 1000),
+               "pmk8550_die_temp": ("pmic_temp", "Power chip", 1000),
+               "pmx75_die_temp": ("pmx_temp", "Modem power chip", 1000),
+               "pmx75_pa_therm1": ("pa1_temp", "Amplifier 1", 1000),
+               "pmx75_pa_therm2": ("pa2_temp", "Amplifier 2", 1000),
+               "pmx75_vph_pwr": ("vph_mv", "Supply rail (mV)", 1000)}
 
 
 def parse_sensors(text):
