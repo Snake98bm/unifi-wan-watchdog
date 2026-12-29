@@ -10,7 +10,7 @@
 # files (command=..., no pty, no forwarding), whatever the watchdog asks for. Your own keys are left alone and the
 # file is backed up first. Nothing else on the modem changes. It then prints what the watchdog will see.
 set -e
-KEY="${WATCHDOG_PUBKEY:?set WATCHDOG_PUBKEY to the watchdog's public key (data/ssh/id_ed25519.pub)}"
+KEY="${WATCHDOG_PUBKEY:?set WATCHDOG_PUBKEY to the public key of the watchdog (data/ssh/id_ed25519.pub)}"
 case "$KEY" in ssh-ed25519\ AAAA*|ssh-rsa\ AAAA*|ecdsa-sha2-*\ AAAA*) ;; *) echo "WATCHDOG_PUBKEY isn't an SSH public key"; exit 1 ;; esac
 BODY=$(echo "$KEY" | awk '{print $2}')
 IIO=/sys/bus/iio/devices/iio:device0

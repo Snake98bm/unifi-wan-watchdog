@@ -15,6 +15,7 @@ lines from pages.dsl_lines(). checks() looks at the samples (oldest first, the n
 import time
 
 WEEK = 7 * 86400
+BASE_LATE = 2 * 86400     # a first save this long after the boot isn't "after the reboot"
 SAME_BOOT = 300                 # boot times this close are the same boot (uptime and save time are rounded)
 WINDOW_MIN = 45 * 60            # the "last hour" is from the newest save at least this much older
 PAIR_MAX = 3 * 3600             # saves further apart don't make an error rate (a gap in the saves)
@@ -43,6 +44,12 @@ def _total(sample, key):
     return sum(ln.get(key) or 0 for ln in sample["lines"] if _up(ln))
 
 
+def _base_name(sample):
+    """What to call the first save of this boot: the saves may not go back to the reboot itself."""
+    late = sample.get("boot") is not None and sample["ts"] - sample["boot"] > BASE_LATE
+    return f"on {_when(sample['ts'])}, the oldest save since the reboot" if late else f"after the reboot ({_when(sample['ts'])})"
+
+
 def _same_boot(a, b):
     return a.get("boot") is not None and b.get("boot") is not None and abs(a["boot"] - b["boot"]) <= SAME_BOOT
 
@@ -60,7 +67,7 @@ def rate_checks(samples, label, drop_pct=10, min_down=60000, min_up=10000):
             was, now = _total(first, key), _total(cur, key)
             if was and now < was * keep:
                 out[f"sync_{key}"] = (f"{label} DSL {name} sync down {100 - now * 100 / was:.0f}% since the reboot: "
-                                      f"{_mbps(now)} Mbps now, {_mbps(was)} Mbps after the reboot ({_when(first['ts'])})")
+                                      f"{_mbps(now)} Mbps now, {_mbps(was)} Mbps {_base_name(first)}")
     for ln in cur["lines"]:
         name = ln["line"]
         base = next((s for s in boot if _up(_line(s, name))), None)
@@ -69,7 +76,7 @@ def rate_checks(samples, label, drop_pct=10, min_down=60000, min_up=10000):
         b = _line(base, name)
         if (min_down and b.get("ds_max") is not None and b["ds_max"] < min_down) or \
                 (min_up and b.get("us_max") is not None and b["us_max"] < min_up):
-            out[f"floor_{name}"] = (f"{label} DSL {name} max attainable after the reboot ({_when(base['ts'])}) is only "
+            out[f"floor_{name}"] = (f"{label} DSL {name} max attainable {_base_name(base)} is only "
                                     f"{_mbps(b.get('ds_max'))}/{_mbps(b.get('us_max'))} Mbps "
                                     f"(want at least {_mbps(min_down)}/{_mbps(min_up)})")
         if base is cur or not _up(ln):

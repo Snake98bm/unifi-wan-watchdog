@@ -32,6 +32,7 @@
 .ct { font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
 </style>
 {% endblock %}
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ csrf_token() }}">{% endmacro %}
 {% macro qlabel(q) %}{{ {"excellent": "Excellent", "good": "Good", "fair": "Fair", "poor": "Poor", "bad": "Bad", "none": "No signal", "on": "Reporting"}[q] }}{% endmacro %}
 {% block body %}
 {% if not wan %}
@@ -48,6 +49,11 @@
   <span class="muted" style="font-size: 12.5px;">{% if m.status_age is not none %}Status read {{ m.status_age|dur }} ago{% elif m.last_sample %}Sampled {{ m.last_sample|when }}{% else %}Waiting for the first QManager read{% endif %}{% if s.settings.signal_sample_minutes %} · antenna history every {{ s.settings.signal_sample_minutes }} min{% else %} · sampler off (Settings → Modem){% endif %}</span>
 </div>
 {% if m.sampler_error %}<div class="banner">Signal sampler: {{ m.sampler_error }}</div>{% endif %}
+{% if m.login_refused %}<form method="post" action="{{ url_for('modem_login_retry', wan=wan) }}" style="margin-bottom: 12px;"
+  onsubmit="return confirm('Send the saved password to the modem once more? QManager locks sign-ins after a few wrong ones.');">{{ csrf() }}<button>Try the sign-in again</button></form>{% endif %}
+{% if m.sensor_error %}<div class="banner">Sensors over SSH: {{ m.sensor_error }}</div>{% endif %}
+{% if m.host_key_changed %}<form method="post" action="{{ url_for('modem_forget_host_key', wan=wan) }}" style="margin-bottom: 12px;"
+  onsubmit="return confirm('Forget the stored modem SSH host key and trust the modem\'s current key?');">{{ csrf() }}<button class="danger">Forget modem host key</button></form>{% endif %}
 
 {% if tab == "signal" %}
 <div class="strip">

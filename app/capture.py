@@ -42,6 +42,11 @@ def qmanager_base(items):
     return None
 
 
+class LoginRefused(PermissionError):
+    """The modem said no to this password (not: locked, not set up, or its web server in trouble)."""
+    refused = True
+
+
 def qmanager_login(session, base, password, timeout=10):
     """Log in to QManager: POST {"password"} to auth/login.sh, which sets the qm_session cookie on the session.
     Raises PermissionError when it's refused (the message says why) or requests errors when unreachable."""
@@ -61,10 +66,12 @@ def qmanager_login(session, base, password, timeout=10):
     if data.get("success") is True:
         return
     if err == "invalid_password":
-        raise PermissionError("login refused - check QUECTEL_PASSWORD")
+        raise LoginRefused("login refused - check QUECTEL_PASSWORD")
     if err == "setup_required":
         raise PermissionError("QManager has no password yet - finish its setup first")
-    raise PermissionError(f"login failed ({err or f'HTTP {r.status_code}'})")
+    if err or r.status_code in (200, 400, 401, 403):
+        raise LoginRefused(f"login failed ({err or f'HTTP {r.status_code}'})")
+    raise PermissionError(f"login failed (HTTP {r.status_code})")
 
 
 def reboot_modem(host, code, timeout=10):
@@ -131,8 +138,10 @@ class Capturer:
         self.codes_by_wan = codes_by_wan or {}
         self.auth_by_wan = auth_by_wan or {}
         self.reboot_hosts = reboot_hosts or {}   # {wan: modem host} for the Device -> Restart reboot
-        self.qm_refused = {}                     # {wan: password QManager refused} - not retried
         os.makedirs(base_dir, exist_ok=True)
+        # {wan: salted hash of the password QManager refused}: not sent again, also not after a restart
+        self.qm_refused_file = os.path.join(base_dir, "qmanager-refused.json")
+        self.qm_refused = self._load_refused()
 
     def has(self, wan_key):
         return bool(self.urls_by_wan.get(wan_key))
@@ -274,24 +283,63 @@ class Capturer:
         self._prune()
         return name, saved, errors
 
+    def _load_refused(self):
+        try:
+            with open(self.qm_refused_file) as f:
+                data = json.load(f)
+            return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_refused(self):
+        try:
+            with open(self.qm_refused_file + ".tmp", "w") as f:
+                json.dump(self.qm_refused, f)
+            os.replace(self.qm_refused_file + ".tmp", self.qm_refused_file)
+        except OSError:
+            pass                                 # still remembered until the watchdog restarts
+
+    @staticmethod
+    def _refused_hash(password, base, salt):
+        """Of the password for this modem address: another password or another address is tried again."""
+        return salt + ":" + hashlib.scrypt(f"{base}\n{password}".encode(), salt=bytes.fromhex(salt),
+                                           n=2 ** 12, r=8, p=1).hex()
+
+    def _was_refused(self, wan_key, password, base):
+        known = self.qm_refused.get(wan_key)
+        try:
+            return bool(known and password) and known == self._refused_hash(password, base, known.split(":", 1)[0])
+        except ValueError:
+            return False
+
+    def login_refused(self, wan_key):
+        """The password set now is one this WAN's QManager refused."""
+        return self._was_refused(wan_key, (self.auth_by_wan.get(wan_key) or ("", ""))[1], self.qm_base(wan_key))
+
+    def allow_login(self, wan_key):
+        """Forget the refusal: the password is sent once more (the modem's own password was changed to match)."""
+        if self.qm_refused.pop(wan_key, None):
+            self._save_refused()
+
     def _qm_login(self, session, base, wan_key, password, errors):
         """Log in to QManager for this capture. Returns True when logged in, else adds the reason to errors.
         A password QManager refused isn't sent again (hourly retries would keep its lockout going)."""
-        if password and self.qm_refused.get(wan_key) == password:
-            errors.append("login: QManager refused this password before - not retried; fix QUECTEL_PASSWORD "
-                          "and restart the watchdog")
+        if self._was_refused(wan_key, password, base):
+            errors.append("login: QManager refused this password before - not retried; fix QUECTEL_PASSWORD, or "
+                          "press 'Try the sign-in again' on the Signal & health page")
             return False
         try:
             qmanager_login(session, base, password, self.timeout)
         except PermissionError as e:
-            if "check QUECTEL_PASSWORD" in str(e):
-                self.qm_refused[wan_key] = password
+            if getattr(e, "refused", False):
+                self.qm_refused[wan_key] = self._refused_hash(password, base, os.urandom(16).hex())
+                self._save_refused()
             errors.append(f"login: {e}")
             return False
         except requests.RequestException as e:
             errors.append(f"login: {e.__class__.__name__} - modem not reachable, skipped its pages")
             return False
-        self.qm_refused.pop(wan_key, None)
+        self.allow_login(wan_key)
         return True
 
     @staticmethod

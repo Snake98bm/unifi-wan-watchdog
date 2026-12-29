@@ -442,6 +442,32 @@ def _hours():
     return RANGES[_range()]
 
 
+@app.post("/modem/<wan>/login-retry")
+@login_required
+def modem_login_retry(wan):
+    if wan not in modem.qm_wans():
+        abort(404)
+    capturer.allow_login(wan)
+    _, err = modem.sample(wan)
+    flash(f"The modem sign-in still doesn't work: {err}" if err else "The modem sign-in works", "error" if err else "ok")
+    return redirect(url_for("modem_page", wan=wan))
+
+
+@app.post("/modem/<wan>/forget-host-key")
+@login_required
+def modem_forget_host_key(wan):
+    if wan not in modem.qm_wans():
+        abort(404)
+    modem_sensors.forget_host_key()
+    events.add("warn", wan, "Stored modem SSH host key forgotten from the web page; the next read trusts the "
+                            "modem's current key")
+    modem.sensor_page(wan)
+    err = modem.sensor_error.get(wan)
+    flash(f"Host key forgotten, but the sensors still can't be read: {err}" if err else
+          "Host key forgotten - the sensors can be read", "error" if err else "ok")
+    return redirect(url_for("modem_page", wan=wan, tab="health"))
+
+
 @app.get("/api/modem/<wan>/signal")
 @login_required
 def api_modem_signal(wan):

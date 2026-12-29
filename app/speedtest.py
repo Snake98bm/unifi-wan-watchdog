@@ -319,6 +319,13 @@ class SpeedTester:
             json.dump(req, f)
         os.replace(path + ".tmp", path)
 
+    def _cancel_request(self, key):
+        """Take back a request the probe never picked up: one that comes back later must not run it unseen."""
+        try:
+            os.remove(os.path.join(self.probe_dir, f"{key}.speedreq.json"))
+        except OSError:
+            pass
+
     def _read_result(self, key):
         try:
             with open(os.path.join(self.probe_dir, f"{key}.speed.json")) as f:
@@ -392,6 +399,8 @@ class SpeedTester:
                              data_mb=round((res.get("down_mb") or 0) + (res.get("up_mb") or 0), 1),
                              colo=res.get("colo"), exit_ip=res.get("exit_ip"),
                              error=res.get("error") or errors or None, link=link or None)
+        if not started:
+            self._cancel_request(key)
         what = "didn't finish in time" if started else "didn't start (probe container not running?)"
         return self._row(key, label, trigger, "failed", error=f"the probe's speed test {what}", link=link or None)
 
