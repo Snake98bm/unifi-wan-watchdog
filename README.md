@@ -72,7 +72,7 @@ why the line went down.
     supply, or PoE dropped), the power cycle is skipped with a clear warning instead of failing at the gateway.
   - **The modem's own sensors (optional):** case, board and amplifier temperatures and its supply rail, read over
     SSH with each save, see below.
-- **Speed tests (scheduled):** at 01:30, 04:30 and 19:00 by default (Settings, Speed test), each WAN in turn
+- **Speed tests (scheduled):** at 01:30, 04:30 and 19:00 by default, each WAN in turn
   (also one the watchdog doesn't manage)
   runs a speed test **in its own probe container**, so it really goes out through that WAN: Cloudflare's speed
   test (`speed.cloudflare.com`, looked up over DNS-over-HTTPS at 1.1.1.1), idle ping, then 10 s download and 10 s
@@ -86,6 +86,8 @@ why the line went down.
   being reset, or whose probe isn't answering is skipped (and listed as skipped); the probe's normal results during
   a test are left out of the latency history. "Run now" on the page tests all WANs or one. Data used is about
   speed x time (10 s at 500 Mbps is about 0.6 GB each way). Optionally the VPN too.
+  The page's **Schedule** card adds and removes daily tests, each for every WAN or just one, and turns the schedule
+  on or off.
 - **Web UI** with a password: status, confirmation pop-ups, event log, settings (saved in `/data`, applied
   live), diagnostics. Light and dark themes follow the browser.
 
@@ -95,7 +97,7 @@ why the line went down.
    (on the gateway itself, not unifi.ui.com).
 2. **Build the image** on the Docker host:
    ```sh
-   docker build -t local/wan-watchdog:3.17 .
+   docker build -t local/wan-watchdog:3.18 .
    ```
 3. **Data folder and SSH key** for the port bounce:
    ```sh
@@ -150,7 +152,8 @@ docker exec wan-watchdog python apitokens.py revoke <id>
 - API callers get one speed test per WAN every 5 minutes and one modem-page save per WAN a minute.
 - JSON endpoints: `GET /api/status`, `/api/speed?days=&wan=`, `/api/captures?wan=&date=&limit=`,
   `/api/captures/<name>`, `/api/events?limit=&wan=&level=`, `/api/whoami`, `/api/modem/<wan>/signal|series|stamp`;
-  `POST /speed/run` (`{"wan": "wan1"}` or nothing for all), `POST /capture/<wan>`.
+  `POST /speed/run` (`{"wan": "wan1"}` or nothing for all), `POST /capture/<wan>`, and with a full token
+  `POST /speed/schedule` (`{"action": "add", "time": "19:00", "wan": "wan1"}`, or `remove` with `"entry": "19:00=wan1"`).
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" http://<watchdog>:8080/api/status
@@ -180,7 +183,7 @@ container log and the watchdog keeps working.
 ## Tests
 
 ```sh
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.17 tests/test_monitor.py
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.18 tests/test_monitor.py
 ```
 (also `test_modem`, `test_probe`, `test_speedtest`, `test_vpn`, `test_config`, `test_capture`, `test_pages`, `test_atparse`,
 `test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`, `test_review_313`), or all at once with

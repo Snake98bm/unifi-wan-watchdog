@@ -25,8 +25,7 @@
     Cloudflare's speed test: {{ s.settings.speedtest_seconds }} s download, then {{ s.settings.speedtest_seconds }} s upload.
     The line is noted during the download: carriers and channel widths for the cellular modem, sync rates for DSL.
     Provider is the cellular carrier and SIM the modem reported (blank for other WANs and tests before v3.10).
-    {% if s.settings.speedtest_enabled %}Scheduled at <b>{{ s.settings.speedtest_times }}</b>{% if next_run %}, next {{ next_run }}{% endif %}.
-    {% else %}<strong>Scheduled tests are off</strong> (Settings, Speed test).{% endif %}</p>
+    </p>
   {% if running %}
     <p><span class="badge warn">Running</span> {{ running.label or "" }} {{ running.phase }}
       <span class="muted">({{ running.trigger }}; {{ running.queue|join(", ") }})</span></p>
@@ -34,6 +33,29 @@
     <form method="post" action="{{ url_for('speed_run') }}" class="inline">{{ csrf() }}<button class="primary">Run now ({{ targets|map(attribute=1)|join(", ") or "nothing to test" }})</button></form>
     {% for key, label in targets %}<form method="post" action="{{ url_for('speed_run') }}" class="inline">{{ csrf() }}<input type="hidden" name="wan" value="{{ key }}"><button>{{ label }} only</button></form> {% endfor %}
   {% endif %}
+</div>
+
+<div class="card" id="schedule" style="margin-bottom: 16px;">
+  <h2>Schedule</h2>
+  <p class="muted">{% if not s.settings.speedtest_enabled %}<strong>Scheduled tests are off.</strong>
+    {% elif next_run %}Every day at these times. Next: {{ next_run|clock }}.{% else %}Nothing scheduled yet.{% endif %}</p>
+  {% if schedule %}
+  <div class="table-wrap"><table>
+    <tr><th>Time</th><th>Tests</th><th></th></tr>
+    {% for r in schedule %}
+    <tr><td style="white-space: nowrap;">{{ r.time }}</td><td>{% if r.wan %}<span class="wan-tag {{ r.wan }}">{{ r.label }}</span>{% else %}Every WAN, one after another{% endif %}</td>
+      <td><form method="post" action="{{ url_for('speed_schedule_change') }}" class="inline">{{ csrf() }}<input type="hidden" name="action" value="remove"><input type="hidden" name="entry" value="{{ r.entry }}"><button aria-label="Remove the {{ r.time }} test">Remove</button></form></td></tr>
+    {% endfor %}
+  </table></div>
+  {% endif %}
+  <div style="margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;">
+    <form method="post" action="{{ url_for('speed_schedule_change') }}" class="inline">{{ csrf() }}<input type="hidden" name="action" value="add">
+      <input type="time" name="time" required aria-label="Time">
+      <select name="wan" aria-label="What to test"><option value="">Every WAN</option>{% for key, label in targets %}<option value="{{ key }}">{{ label }} only</option>{% endfor %}</select>
+      <button class="primary">Add</button></form>
+    <form method="post" action="{{ url_for('speed_schedule_change') }}" class="inline">{{ csrf() }}<input type="hidden" name="action" value="switch">{% if not s.settings.speedtest_enabled %}<input type="hidden" name="enabled" value="on">{% endif %}
+      <button>Turn the schedule {{ "off" if s.settings.speedtest_enabled else "on" }}</button></form>
+  </div>
 </div>
 
 {% if charts[0].series or charts[1].series %}

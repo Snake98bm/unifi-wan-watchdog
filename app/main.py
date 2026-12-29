@@ -27,7 +27,7 @@ from bounce import Bouncer
 from capture import Capturer, schedule_slot
 from modem import SSH_SENSORS, ModemSensors, ModemStore, ModemWatch
 from monitor import Monitor
-from speedtest import SpeedStore, SpeedTester, by_setup, chart_data, link_text
+from speedtest import SpeedStore, SpeedTester, by_setup, chart_data, link_text, parse_schedule
 from store import migrate_wan_keys, wan_label_map, Events, Probes, Settings
 from unifi import UniFi, UniFiError
 from version import VERSION
@@ -198,6 +198,12 @@ app.config.update(SECRET_KEY=secret_key(), SESSION_COOKIE_HTTPONLY=True, SESSION
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 failed_logins = {}  # ip -> [timestamps]
 failed_tokens = {}  # ip -> [timestamps] of bad API tokens
+
+
+@app.template_filter("clock")
+def fmt_clock(text):
+    """'19:00' -> '7:00 PM', also inside 'tomorrow 01:30'."""
+    return re.sub(r"(\d\d):(\d\d)", lambda m: f"{int(m[1]) % 12 or 12}:{m[2]} {'PM' if int(m[1]) > 11 else 'AM'}", text)
 
 
 @app.template_filter("when")
@@ -861,7 +867,54 @@ def speed_page():
     return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, labels), days=days,
                            charts=chart_data(tests, labels), chart_from=round(now - days * 86400), chart_to=round(now),
                            running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
-                           targets=speed.targets())
+                           targets=speed.targets(), schedule=schedule_rows(labels))
+
+
+def schedule_rows(labels):
+    """[{"entry": "19:00=wan1", "time": "7:00 PM", "wan", "label"}] for the page; wan "" = every WAN."""
+    names = {**labels, "vpn": monitor.vpn_label}
+    return [{"entry": f"{h:02d}:{m:02d}" + (f"={key}" if key else ""), "time": fmt_clock(f"{h:02d}:{m:02d}"),
+             "wan": key, "label": names.get(key, key)} for h, m, key in speed.schedule()]
+
+
+@app.post("/speed/schedule")
+@login_required
+def speed_schedule_change():
+    """The Schedule card: action=add (time=HH:MM, wan=wan1|wan2|vpn or nothing for every WAN), remove (entry=) or
+    switch (enabled=on). Saved in the same settings as the Settings page."""
+    action = _form_or_json("action")
+    entries = [e for e in str(settings.get("speedtest_times") or "").split(", ") if e]
+    if action == "switch":
+        change = {"speedtest_enabled": _form_or_json("enabled") in ("on", True)}
+        done = "Scheduled speed tests are " + ("on" if change["speedtest_enabled"] else "off")
+    elif action == "add":
+        at, wan = str(_form_or_json("time") or "").strip(), str(_form_or_json("wan") or "")
+        try:
+            (h, m, key), = parse_schedule(f"{at}={wan}" if wan else at)
+        except ValueError:
+            return _schedule_answer(["pick a time and a WAN from the list"], "")
+        entry = f"{h:02d}:{m:02d}" + (f"={key}" if key else "")
+        if entry in entries or (key.startswith("wan") and entry[:5] in entries):
+            return _schedule_answer(["that test is already on the schedule"], "")
+        change, done = {"speedtest_times": ", ".join(entries + [entry])}, "Speed test added to the schedule"
+    elif action == "remove":
+        entry = _form_or_json("entry")
+        if entry not in entries:
+            return _schedule_answer(["that test isn't on the schedule any more"], "")
+        change = {"speedtest_times": ", ".join(e for e in entries if e != entry)}
+        done = "Speed test removed from the schedule"
+    else:
+        abort(400)
+    source = f"API token '{g.api_token['name']}'" if is_api() else "the web page"
+    return _schedule_answer(save_settings(change, partial=True, source=source), done)
+
+
+def _schedule_answer(errors, done):
+    if is_api():
+        return jsonify(ok=not errors, error="; ".join(errors) or None, speedtest_times=settings.get("speedtest_times"),
+                       enabled=settings.get("speedtest_enabled")), (400 if errors else 200)
+    flash("; ".join(errors) if errors else done, "error" if errors else "ok")
+    return redirect(url_for("speed_page") + "#schedule")
 
 
 @app.post("/speed/run")

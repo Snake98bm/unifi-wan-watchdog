@@ -53,7 +53,8 @@ FIELDS = {
                           "widths for the cellular modem, sync rates for DSL (Speed tests page). Run now works even "
                           "when this is off."),
     "speedtest_times": ("Speed test", "Run at (HH:MM, local)", "times", "01:30, 04:30, 19:00", None, None,
-                        "Comma-separated, 24-hour clock."),
+                        "Comma-separated, 24-hour clock. A plain time tests every WAN; 19:00=wan1 tests only WAN 1 "
+                        "(wan1, wan2 or vpn). Easier to change on the Speed tests page."),
     "speedtest_seconds": ("Speed test", "Seconds per direction", "int", 10, 5, 30,
                           "Download, then upload, this long each (plus 2 s of ramp-up not counted). Data used is about "
                           "speed x time: 10 s at 500 Mbps is about 0.6 GB."),
@@ -287,14 +288,16 @@ def validate(form, partial=True):
             clean[key] = "\n".join(items)
         elif kind == "times":
             items = [t for t in re.split(r"[\s,;]+", str(raw).strip()) if t]
-            bad = [t for t in items if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", t)]
+            bad = [t for t in items if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d(=(wan1|wan2|vpn))?", t)]
             if bad:
-                errors.append(f"{label}: not a time (HH:MM): {bad[0]}")
+                errors.append(f"{label}: not a time (HH:MM, or HH:MM=wan1): {bad[0]}")
                 continue
             if len(items) > 24:
                 errors.append(f"{label}: at most 24 times")
                 continue
-            clean[key] = ", ".join(sorted({f"{int(t.split(':')[0]):02d}:{t.split(':')[1]}" for t in items}))
+            times = {f"{int(t.split(':')[0]):02d}:{t.split(':')[1]}" for t in items}
+            # a plain time already covers every WAN (the VPN has its own switch, so it keeps its entry)
+            clean[key] = ", ".join(sorted(t for t in times if "=wan" not in t or t[:5] not in times))
         elif kind == "tun":
             v = str(raw).strip()
             if v and not re.fullmatch(r"tun[a-z0-9]{1,12}", v):
