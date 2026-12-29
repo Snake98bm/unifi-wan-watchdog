@@ -76,7 +76,7 @@ PROBE_STALE_SECONDS = 90          # an older probe result (or 3 probe intervals)
 VPN_KEY = "vpn"                   # the VPN probe writes probes/vpn.json; events and history use this key
 VPN_SETTLE_SECONDS = 15           # probe results from the first seconds after a reconnect are ignored
 DSL_CONFIRM_SECONDS = 300         # a bonded pair down in saves this far apart is logged (not a retrain blip)
-DSL_HISTORY_CAPTURES = 400        # at start, look back this many saves for when a pair went down
+DSL_HISTORY_CAPTURES = 400        # at start, look back this many saves for when a pair went down (more while the box is up)
 
 
 def _name_time(name):
@@ -479,6 +479,8 @@ class Monitor(threading.Thread):
                                       f"route and kill switch for the probe's VLAN")
             return "ok", detail
         if state == "fail":
+            if probe.get("speedtest"):               # the line was full on purpose: says nothing about it
+                return "unknown", "a speed test was running"
             return "fail", detail
         return "unknown", detail or "probe has no result yet"
 
@@ -559,7 +561,9 @@ class Monitor(threading.Thread):
         w.probe_verdict, w.probe_note = verdict, note
         w.probe = probe if verdict != "off" else None
         new = bool(probe) and verdict != "off" and probe.get("ts") != w.probe_ts
-        if verdict != "fail":
+        if verdict == "unknown" and (probe or {}).get("speedtest"):
+            pass                                     # neither proves nor disproves the line: the count stays
+        elif verdict != "fail":
             w.probe_fails = 0
         elif new:
             w.probe_fails += 1
@@ -601,6 +605,8 @@ class Monitor(threading.Thread):
             return "unknown", "waiting for a probe result from after the reconnect"
         state, detail = probe.get("state"), probe.get("detail") or ""
         if state == "fail":
+            if probe.get("speedtest"):
+                return "unknown", "a speed test was running"
             return "fail", detail
         if state != "ok":
             return "unknown", detail or "probe has no result yet"
@@ -626,7 +632,9 @@ class Monitor(threading.Thread):
         v.verdict, v.note = verdict, note
         v.probe = probe if verdict != "off" else None
         new = bool(probe) and verdict != "off" and probe.get("ts") != v.probe_ts
-        if verdict != "fail":
+        if verdict == "unknown" and (probe or {}).get("speedtest"):
+            pass
+        elif verdict != "fail":
             v.fails = 0
         elif new:
             v.fails += 1
@@ -1131,14 +1139,16 @@ class Monitor(threading.Thread):
             return
         for w in self.wans:
             try:
-                names = self.capture.list(w.key)[:DSL_HISTORY_CAPTURES]
+                names = self.capture.list(w.key)
             except Exception:
                 continue
             samples, d, walking = [], None, True
-            for name in names:                       # newest first
+            for i, name in enumerate(names):         # newest first
                 s = self._dsl_sample(name)
                 if s is None:
                     continue
+                if i >= DSL_HISTORY_CAPTURES and samples and not dsl_same_boot(s, samples[0]):
+                    break                            # older ones only as far as the box's latest boot (the rate baseline)
                 if samples and not walking and s["ts"] < samples[0]["ts"] - DSL_WEEK - 3600 \
                         and not dsl_same_boot(s, samples[0]):
                     break

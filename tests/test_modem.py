@@ -42,6 +42,9 @@ class FakeCapture:
     def qm_base(self, wan):
         return "https://192.0.2.1" if wan == "wan1" else None
 
+    def login_refused(self, wan):
+        return False
+
     def qm_fetch(self, wan, paths):
         if isinstance(self.fetch, Exception):
             raise self.fetch

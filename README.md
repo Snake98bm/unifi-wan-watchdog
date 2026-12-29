@@ -97,7 +97,7 @@ why the line went down.
    (on the gateway itself, not unifi.ui.com).
 2. **Build the image** on the Docker host:
    ```sh
-   docker build -t local/wan-watchdog:3.19 .
+   docker build -t local/wan-watchdog:3.20 .
    ```
 3. **Data folder and SSH key** for the port bounce:
    ```sh
@@ -173,6 +173,15 @@ says "the gateway shows a DIFFERENT certificate". After renewing the gateway's c
 - `UNIFI_CERT_PIN=off`: no pinning (as before 3.13).
 - `UNIFI_VERIFY_SSL=true`: for a gateway with a real certificate; checks it the normal way, no pinning.
 
+## The modem's password and SSH host key
+
+A password QManager refused is not sent again, also not after a restart, because QManager locks sign-ins after a few
+wrong ones. Changing `QUECTEL_PASSWORD` sends the new one. If you changed the modem's password to match instead, press
+**Try the sign-in again** on the Signal & health page.
+
+The modem's SSH host key is remembered in `ssh/known_hosts_modem` in the data folder. After a new modem or a firmware
+update that changed it, press **Forget modem host key** on the same page.
+
 ## Health
 
 `GET /healthz` answers `ok` while the watch loop is going round, also when the gateway can't be read (the
@@ -183,10 +192,10 @@ container log and the watchdog keeps working.
 ## Tests
 
 ```sh
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.19 tests/test_monitor.py
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python local/wan-watchdog:3.20 tests/test_monitor.py
 ```
 (also `test_modem`, `test_probe`, `test_speedtest`, `test_vpn`, `test_config`, `test_capture`, `test_pages`, `test_atparse`,
-`test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`, `test_review_313`), or all at once with
+`test_dsl`, `test_unifi`, `test_bounce`, `test_main`, `test_api`, `test_review_313`, `test_v319`), or all at once with
 `python -m pytest tests`.
 
 ## Notes
