@@ -23,7 +23,7 @@ from modem import status_metrics
 from store import make_tables
 
 SPEED_KEEP_DAYS = 365
-TIMES_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+TIMES_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)(?:=(wan1|wan2|vpn))?$")
 START_TIMEOUT = 90          # the probe looks for a request every 2 s, but may be mid-round
 COLUMNS = ("ts", "wan", "label", "trigger", "state", "down_mbps", "up_mbps", "idle_ms", "down_ms", "up_ms",
            "data_mb", "colo", "exit_ip", "error", "link", "carrier", "sim_slot")
@@ -31,8 +31,8 @@ ADDED_COLUMNS = (("carrier", "TEXT"), ("sim_slot", "TEXT"))      # v3.10: added 
 PROVIDER_MAX_AGE = 1800     # a cached QManager status older than this is read again for the provider
 
 
-def parse_times(text):
-    """'01:30, 4:30 19:00' -> [(1, 30), (4, 30), (19, 0)] (sorted, no repeats). Raises ValueError."""
+def parse_schedule(text):
+    """'4:30, 19:00=wan1' -> [(4, 30, ""), (19, 0, "wan1")] (sorted, no repeats; "" = every WAN). Raises ValueError."""
     out = set()
     for part in re.split(r"[\s,;]+", str(text or "").strip()):
         if not part:
@@ -40,8 +40,13 @@ def parse_times(text):
         m = TIMES_RE.match(part)
         if not m:
             raise ValueError(f"not a time (HH:MM): {part}")
-        out.add((int(m.group(1)), int(m.group(2))))
+        out.add((int(m.group(1)), int(m.group(2)), m.group(3) or ""))
     return sorted(out)
+
+
+def parse_times(text):
+    """The times alone: '01:30, 4:30=wan1' -> [(1, 30), (4, 30)]. Raises ValueError."""
+    return sorted({(h, m) for h, m, _ in parse_schedule(text)})
 
 
 def fmt_times(times):
@@ -168,6 +173,29 @@ def by_setup(rows, labels=None):
     return sorted(out, key=lambda g: (g["wan"], -g["tests"]))
 
 
+CHARTS = (("Download", "Mbps", lambda r: r["down_mbps"]), ("Upload", "Mbps", lambda r: r["up_mbps"]),
+          ("Idle latency", "ms", lambda r: r["idle_ms"]),
+          ("Loaded latency", "ms", lambda r: max((v for v in (r["down_ms"], r["up_ms"]) if v is not None), default=None)))
+
+
+def chart_data(rows, labels=None):
+    """Finished tests as lines for the page's graphs, one per WAN (and the VPN), oldest point first:
+    [{"title", "unit", "series": [{"wan", "label", "points": [[ts, value], ...]}]}]. rows are newest first, so the
+    first label seen is the latest one; labels ({wan: current name}) wins, as in by_setup. Loaded latency is the
+    higher of the two readings (during the download, during the upload)."""
+    done = [r for r in rows if r["state"] == "done"]
+    names = {}
+    for r in done:
+        names.setdefault(r["wan"], (labels or {}).get(r["wan"]) or r["label"] or r["wan"])
+    out = []
+    for title, unit, value in CHARTS:
+        series = [{"wan": wan, "label": names[wan],
+                   "points": [[round(r["ts"]), value(r)] for r in reversed(done)
+                              if r["wan"] == wan and value(r) is not None]} for wan in sorted(names)]
+        out.append({"title": title, "unit": unit, "series": [s for s in series if s["points"]]})
+    return out
+
+
 class SpeedTester:
     """Runs the tests (one WAN at a time, in a thread) and keeps the schedule."""
 
@@ -180,23 +208,31 @@ class SpeedTester:
         self.lock = threading.Lock()
 
     # ----- schedule -----
-    def times(self):
+    def schedule(self):
         try:
-            return parse_times(self.settings.get("speedtest_times"))
+            return parse_schedule(self.settings.get("speedtest_times"))
         except ValueError:
             return []
+
+    def times(self):
+        return sorted({(h, m) for h, m, _ in self.schedule()})
 
     def tick(self, now_dt):
         """Called about every 30 s: start the run for a scheduled time once. Returns True if one was started."""
         if not self.settings.get("speedtest_enabled") or not self.probe_dir:
             return False
-        if (now_dt.hour, now_dt.minute) not in self.times():
+        due = {key for h, m, key in self.schedule() if (h, m) == (now_dt.hour, now_dt.minute)}
+        if not due:
             return False
         key = now_dt.strftime("%Y%m%d%H%M")
         if self.settings.get("speedtest_last") == key:
             return False
         self.settings.set(speedtest_last=key)          # mark first: a failed run isn't retried in a loop
-        ok, _ = self.start(f"scheduled {now_dt:%H:%M}")
+        if "" in due:                                  # every WAN, plus the VPN if it has an entry of its own
+            due = {k for k, _ in self.targets()} | (due - {""})
+        ok, why = self.start(f"scheduled {now_dt:%H:%M}", only=due)
+        if not ok:
+            self.events.add("info", None, f"Scheduled {now_dt:%H:%M} speed test not run: {why}")
         return ok
 
     def next_run(self, now_dt):
@@ -210,9 +246,9 @@ class SpeedTester:
 
     # ----- running -----
     def targets(self):
-        """[(key, label)] to test: the enabled WANs (WAN 1 first), then the VPN when chosen and watched."""
-        out = [(w.key, w.label) for w in sorted(self.monitor.wans, key=lambda w: w.key)
-               if self.monitor._enabled(w.key)]
+        """[(key, label)] to test: every WAN (WAN 1 first), also one the watchdog doesn't manage (a test only
+        measures, it never resets), then the VPN when chosen and watched."""
+        out = [(w.key, w.label) for w in sorted(self.monitor.wans, key=lambda w: w.key)]
         if self.settings.get("speedtest_vpn") and self.settings.get("vpn_check"):
             out.append(("vpn", self.monitor.vpn_label))
         return out
@@ -221,15 +257,16 @@ class SpeedTester:
         return bool(self.thread and self.thread.is_alive())
 
     def start(self, trigger, only=None):
-        """Start a run in the background. only = one key. Returns (ok, message)."""
+        """Start a run in the background. only = one key, or a set of keys. Returns (ok, message)."""
+        keys = {only} if isinstance(only, str) else only
         if not self.probe_dir:
             return False, "no probe folder - speed tests run in the probe containers"
         with self.lock:
             if self.running():
                 return False, "a speed test is already running"
-            targets = [t for t in self.targets() if only is None or t[0] == only]
+            targets = [t for t in self.targets() if keys is None or t[0] in keys]
             if not targets:
-                return False, "nothing to test (WANs turned off?)"
+                return False, "nothing to test"
             self.status = {"trigger": trigger, "since": self.clock(), "queue": [lbl for _, lbl in targets],
                            "wan": None, "label": None, "phase": "starting"}
             self.thread = threading.Thread(target=self._run_all, args=(targets, trigger), daemon=True,
@@ -270,7 +307,7 @@ class SpeedTester:
             w = next((w for w in m.wans if w.key == key), None)
             if w is None:
                 return "unknown WAN"
-            if not w.healthy:
+            if w.state not in ("up", "private"):       # behind the modem's own NAT it can still be measured
                 return f"WAN is {w.state}"
             if w.probe_verdict not in ("ok", "off"):
                 return f"its internet probe isn't OK ({w.probe_verdict})"
@@ -281,6 +318,13 @@ class SpeedTester:
         with open(path + ".tmp", "w") as f:
             json.dump(req, f)
         os.replace(path + ".tmp", path)
+
+    def _cancel_request(self, key):
+        """Take back a request the probe never picked up: one that comes back later must not run it unseen."""
+        try:
+            os.remove(os.path.join(self.probe_dir, f"{key}.speedreq.json"))
+        except OSError:
+            pass
 
     def _read_result(self, key):
         try:
@@ -355,6 +399,8 @@ class SpeedTester:
                              data_mb=round((res.get("down_mb") or 0) + (res.get("up_mb") or 0), 1),
                              colo=res.get("colo"), exit_ip=res.get("exit_ip"),
                              error=res.get("error") or errors or None, link=link or None)
+        if not started:
+            self._cancel_request(key)
         what = "didn't finish in time" if started else "didn't start (probe container not running?)"
         return self._row(key, label, trigger, "failed", error=f"the probe's speed test {what}", link=link or None)
 

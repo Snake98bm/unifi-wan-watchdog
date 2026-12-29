@@ -76,7 +76,7 @@ textarea { font-family: ui-monospace, Consolas, monospace; font-size: 13px; min-
       {% elif kind in ("int", "float") %}
         <label for="{{ key }}">{{ f[1] }}</label>
         <div><input type="number" id="{{ key }}" name="{{ key }}" value="{{ values[key] }}" min="{{ f[4] }}" max="{{ f[5] }}"{% if kind == "float" %} step="0.1"{% endif %} required>
-          <div class="default">default {{ defaults[key] }} &middot; {{ f[4] }}&ndash;{{ f[5] }}</div></div>
+          <div class="default">default {{ defaults[key] }} &middot; {{ f[4] }}&ndash;{{ f[5] }}{% if "(°C)" in f[1] and tunit == "°F" %} &middot; now {{ values[key]|deg }} °F{% endif %}</div></div>
       {% elif kind == "aturl" %}
         <label for="{{ key }}" class="wide">{{ f[1] }}</label>
         <div class="wide"><input type="text" id="{{ key }}" name="{{ key }}" value="{{ values[key] }}" spellcheck="false"></div>
@@ -86,6 +86,9 @@ textarea { font-family: ui-monospace, Consolas, monospace; font-size: 13px; min-
       {% elif kind == "wan" %}
         <label for="{{ key }}">{{ f[1] }}</label>
         <div><select id="{{ key }}" name="{{ key }}">{% for k, n in wan_names.items() %}<option value="{{ k }}" {{ "selected" if values[key] == k }}>{{ n }}</option>{% endfor %}</select></div>
+      {% elif kind == "tempunit" %}
+        <label for="{{ key }}">{{ f[1] }}</label>
+        <div><select id="{{ key }}" name="{{ key }}">{% for k, n in temp_units.items() %}<option value="{{ k }}" {{ "selected" if values[key] == k }}>{{ n }}</option>{% endfor %}</select></div>
       {% elif kind == "schedule" %}
         <label for="{{ key }}">{{ f[1] }}</label>
         <div><select id="{{ key }}" name="{{ key }}">{% for k, n in schedules.items() %}<option value="{{ k }}" {{ "selected" if values[key] == k }}>{{ n }}</option>{% endfor %}</select></div>

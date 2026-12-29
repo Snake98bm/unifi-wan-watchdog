@@ -20,19 +20,18 @@
 set -e
 D=/data/wan-watchdog
 AK=/root/.ssh/authorized_keys
-KEY="${WATCHDOG_PUBKEY:?set WATCHDOG_PUBKEY to the watchdog's public key (data/ssh/id_ed25519.pub)}"
+KEY="${WATCHDOG_PUBKEY:?set WATCHDOG_PUBKEY to the public key of the watchdog (data/ssh/id_ed25519.pub)}"
 case "$KEY" in ssh-ed25519\ AAAA*|ssh-rsa\ AAAA*|ecdsa-sha2-*\ AAAA*) ;; *) echo "WATCHDOG_PUBKEY isn't an SSH public key"; exit 1 ;; esac
-TAG=$(echo "$KEY" | awk '{print $3}')
-[ -n "$TAG" ] || { echo "WATCHDOG_PUBKEY needs a comment at the end (e.g. wan-watchdog)"; exit 1; }
+BODY=$(echo "$KEY" | awk '{print $2}')
 IFACES="${WAN_IFACES:-eth8 eth9}"
 for i in $IFACES; do case "$i" in eth[0-9]|eth[0-9][0-9]) ;; *) echo "WAN_IFACES: bad interface '$i'"; exit 1 ;; esac; done
 VPNS="${VPN_IFACES:-}"
 for i in $VPNS; do case "$i" in tun*[!a-z0-9]*|tun) echo "VPN_IFACES: bad interface '$i'"; exit 1 ;; tun*) ;;
   *) echo "VPN_IFACES: bad interface '$i'"; exit 1 ;; esac; done
 
-# every authorized_keys line except the watchdog's (its key comment is the last field; exact match, no regex,
-# and awk succeeds even when nothing is left)
-others() { awk -v t="$TAG" '$NF != t' "$AK"; }
+# every authorized_keys line except the watchdog's: the ones with this key, whatever their comment, and the ones
+# locked to our script (an older watchdog key). Plain text matches, no regex; awk succeeds even when nothing is left
+others() { awk -v b="$BODY" -v c="command=\"$D/wan-bounce.sh\"" 'index($0, b) == 0 && index($0, c) == 0' "$AK"; }
 
 if [ "$1" = "remove" ]; then
   if [ -f "$AK" ]; then

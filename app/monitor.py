@@ -76,7 +76,7 @@ PROBE_STALE_SECONDS = 90          # an older probe result (or 3 probe intervals)
 VPN_KEY = "vpn"                   # the VPN probe writes probes/vpn.json; events and history use this key
 VPN_SETTLE_SECONDS = 15           # probe results from the first seconds after a reconnect are ignored
 DSL_CONFIRM_SECONDS = 300         # a bonded pair down in saves this far apart is logged (not a retrain blip)
-DSL_HISTORY_CAPTURES = 400        # at start, look back this many saves for when a pair went down
+DSL_HISTORY_CAPTURES = 400        # at start, look back this many saves for when a pair went down (more while the box is up)
 
 
 def _name_time(name):
@@ -103,6 +103,7 @@ class Wan:
         self.ip = None
         self.ifname = None
         self.link = None
+        self.speed = None          # the port's link speed in Mbps
         self.poe = None
         self.down_since = None
         self.private_since = None
@@ -135,6 +136,7 @@ class Wan:
         self.wrong_path_logged = False
         self.probe_doubt_logged = False   # "probe fails but the gateway's monitors say the line works" logged
         self.stale_unifi = False          # UniFi says down but the probe proves the WAN works
+        self.unifi_bad_since = None       # when UniFi started reporting no link / no IP
         # bonded DSL (AT&T): {"lines", "ts", "down": [line names down while another is up], "since", "confirmed",
         # "alerts": {key: message}} for the dashboard, and the saves' samples for the checks (dsl.py)
         self.dsl = None
@@ -171,7 +173,7 @@ class Wan:
         return {
             "key": self.key, "label": self.label, "port": self.port, "state": self.state,
             "name": "WAN " + self.key[3:] if self.key.startswith("wan") else self.key,
-            "ip": self.ip, "ifname": self.ifname, "link": self.link, "poe": self.poe,
+            "ip": self.ip, "ifname": self.ifname, "link": self.link, "speed": self.speed, "poe": self.poe,
             "down_for": int(now - self.down_since) if self.down_since else None,
             "private_for": int(now - self.private_since) if self.private_since else None,
             "last_cycle": self.last_cycle, "last_bounce": self.last_bounce,
@@ -477,6 +479,8 @@ class Monitor(threading.Thread):
                                       f"route and kill switch for the probe's VLAN")
             return "ok", detail
         if state == "fail":
+            if probe.get("speedtest"):               # the line was full on purpose: says nothing about it
+                return "unknown", "a speed test was running"
             return "fail", detail
         return "unknown", detail or "probe has no result yet"
 
@@ -557,7 +561,9 @@ class Monitor(threading.Thread):
         w.probe_verdict, w.probe_note = verdict, note
         w.probe = probe if verdict != "off" else None
         new = bool(probe) and verdict != "off" and probe.get("ts") != w.probe_ts
-        if verdict != "fail":
+        if verdict == "unknown" and (probe or {}).get("speedtest"):
+            pass                                     # neither proves nor disproves the line: the count stays
+        elif verdict != "fail":
             w.probe_fails = 0
         elif new:
             w.probe_fails += 1
@@ -599,6 +605,8 @@ class Monitor(threading.Thread):
             return "unknown", "waiting for a probe result from after the reconnect"
         state, detail = probe.get("state"), probe.get("detail") or ""
         if state == "fail":
+            if probe.get("speedtest"):
+                return "unknown", "a speed test was running"
             return "fail", detail
         if state != "ok":
             return "unknown", detail or "probe has no result yet"
@@ -624,7 +632,9 @@ class Monitor(threading.Thread):
         v.verdict, v.note = verdict, note
         v.probe = probe if verdict != "off" else None
         new = bool(probe) and verdict != "off" and probe.get("ts") != v.probe_ts
-        if verdict != "fail":
+        if verdict == "unknown" and (probe or {}).get("speedtest"):
+            pass
+        elif verdict != "fail":
             v.fails = 0
         elif new:
             v.fails += 1
@@ -793,10 +803,14 @@ class Monitor(threading.Thread):
         ip = self._wan_ip(info)
         old_state, old_ip = (w.state if w.seen else None), w.ip
         self._track_probe(w, probe)
-        if (not up or not ip) and self._probe_vouches(w):
+        bad = not up or not ip
+        w.unifi_bad_since = (w.unifi_bad_since or now) if bad else None
+        if bad and self._probe_vouches(w):
             # e.g. the UniFi Network app restarting: its first report has no WAN data. The probe just got out
-            # through this WAN's own public IP, so the WAN works and UniFi's data is what's wrong.
-            if not w.stale_unifi:
+            # through this WAN's own public IP, so the WAN works and UniFi's data is what's wrong. Only a probe
+            # round started after UniFi's report proves that; until one is in (or the last one gets too old) the
+            # WAN keeps its state and nothing is logged, because the link may just have dropped.
+            if not w.stale_unifi and float(w.probe.get("ts") or 0) > w.unifi_bad_since:
                 w.stale_unifi = True
                 self.events.add("warn", w.key, f"UniFi reports {w.label} down ({'no link' if not up else 'no IP'}) "
                                                f"but its probe is getting out through {w.ip}: treating UniFi's "
@@ -808,6 +822,7 @@ class Monitor(threading.Thread):
         w.up, w.ip = up, ip
         w.ifname = info.get("ifname") or w.ifname
         w.link = port.get("up")
+        w.speed = port.get("speed") if w.link and isinstance(port.get("speed"), int) else None
         w.poe = poe_numbers(port)
         if self.modem and w.poe:
             try:
@@ -986,7 +1001,7 @@ class Monitor(threading.Thread):
         due = []
         for w in self.wans:  # self.wans is already in priority order (AT&T first)
             if not self._enabled(w.key):
-                w.note = "not managed (disabled on the Settings page)"
+                w.note = ""             # the page already shows "not managed" at the top of its card
                 continue
             if w.bouncing:
                 w.note = "manual port bounce running"
@@ -1124,14 +1139,16 @@ class Monitor(threading.Thread):
             return
         for w in self.wans:
             try:
-                names = self.capture.list(w.key)[:DSL_HISTORY_CAPTURES]
+                names = self.capture.list(w.key)
             except Exception:
                 continue
             samples, d, walking = [], None, True
-            for name in names:                       # newest first
+            for i, name in enumerate(names):         # newest first
                 s = self._dsl_sample(name)
                 if s is None:
                     continue
+                if i >= DSL_HISTORY_CAPTURES and samples and not dsl_same_boot(s, samples[0]):
+                    break                            # older ones only as far as the box's latest boot (the rate baseline)
                 if samples and not walking and s["ts"] < samples[0]["ts"] - DSL_WEEK - 3600 \
                         and not dsl_same_boot(s, samples[0]):
                     break

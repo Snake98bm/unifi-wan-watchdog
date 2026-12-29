@@ -32,6 +32,7 @@
 .ct { font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
 </style>
 {% endblock %}
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ csrf_token() }}">{% endmacro %}
 {% macro qlabel(q) %}{{ {"excellent": "Excellent", "good": "Good", "fair": "Fair", "poor": "Poor", "bad": "Bad", "none": "No signal", "on": "Reporting"}[q] }}{% endmacro %}
 {% block body %}
 {% if not wan %}
@@ -48,6 +49,11 @@
   <span class="muted" style="font-size: 12.5px;">{% if m.status_age is not none %}Status read {{ m.status_age|dur }} ago{% elif m.last_sample %}Sampled {{ m.last_sample|when }}{% else %}Waiting for the first QManager read{% endif %}{% if s.settings.signal_sample_minutes %} · antenna history every {{ s.settings.signal_sample_minutes }} min{% else %} · sampler off (Settings → Modem){% endif %}</span>
 </div>
 {% if m.sampler_error %}<div class="banner">Signal sampler: {{ m.sampler_error }}</div>{% endif %}
+{% if m.login_refused %}<form method="post" action="{{ url_for('modem_login_retry', wan=wan) }}" style="margin-bottom: 12px;"
+  onsubmit="return confirm('Send the saved password to the modem once more? QManager locks sign-ins after a few wrong ones.');">{{ csrf() }}<button>Try the sign-in again</button></form>{% endif %}
+{% if m.sensor_error %}<div class="banner">Sensors over SSH: {{ m.sensor_error }}</div>{% endif %}
+{% if m.host_key_changed %}<form method="post" action="{{ url_for('modem_forget_host_key', wan=wan) }}" style="margin-bottom: 12px;"
+  onsubmit="return confirm('Forget the stored modem SSH host key and trust the modem\'s current key?');">{{ csrf() }}<button class="danger">Forget modem host key</button></form>{% endif %}
 
 {% if tab == "signal" %}
 <div class="strip">
@@ -58,7 +64,7 @@
   <div class="stat"><small>5G chains reporting</small><b style="color: var(--nr);">{{ m.antennas.nr.chains }}<small>/4</small></b></div>
   {% endif %}
   <div class="stat"><small>Carriers</small><b style="font-size: 15px;">{{ m.network.total_bandwidth_mhz or "–" }} <small>MHz</small></b><small>{{ m.network.bandwidth_details or "" }}</small></div>
-  <div class="stat"><small>Temperature</small><b class="{{ 'bad' if m.heat == 'alert' else ('warn-t' if m.heat == 'warn' else '') }}">{{ "%.0f"|format(m.temp) if m.temp is not none else "–" }} <small>°C</small></b></div>
+  <div class="stat"><small>Temperature</small><b class="{{ 'bad' if m.heat == 'alert' else ('warn-t' if m.heat == 'warn' else '') }}">{{ m.temp|deg }} <small>{{ tunit }}</small></b></div>
 </div>
 
 {% if m.antennas %}
@@ -113,14 +119,14 @@
 
 {% else %}
 <div class="strip">
-  <div class="stat"><small>Temperature{% if m.temp_source %} · {{ m.temp_source }}{% endif %}</small><b class="{{ 'bad' if m.heat == 'alert' else ('warn-t' if m.heat == 'warn' else '') }}">{{ "%.0f"|format(m.temp) if m.temp is not none else "–" }} <small>°C</small></b><small>warn {{ m.warn }} · alert {{ m.alert }}</small></div>
-  <div class="stat"><small>CPU / ambient</small><b>{{ m.latest.cpu_temp|round|int if m.latest.cpu_temp is not none else "–" }}<small> / {{ m.latest.ambient_temp|round|int if m.latest.ambient_temp is not none else "–" }} °C</small></b></div>
-  <div class="stat"><small>Case (SSH)</small><b>{{ m.latest.case_temp|round|int if m.latest.case_temp is not none else "–" }} <small>°C</small></b>{% if not s.settings.modem_ssh %}<small>off (Settings → Modem)</small>{% endif %}</div>
+  <div class="stat"><small>Temperature{% if m.temp_source %} · {{ m.temp_source }}{% endif %}</small><b class="{{ 'bad' if m.heat == 'alert' else ('warn-t' if m.heat == 'warn' else '') }}">{{ m.temp|deg }} <small>{{ tunit }}</small></b><small>warn {{ m.warn|deg }} · alert {{ m.alert|deg }}</small></div>
+  <div class="stat"><small>CPU / ambient</small><b>{{ m.latest.cpu_temp|deg }}<small> / {{ m.latest.ambient_temp|deg }} {{ tunit }}</small></b></div>
+  <div class="stat"><small>Case (SSH)</small><b>{{ m.latest.case_temp|deg }} <small>{{ tunit }}</small></b>{% if not s.settings.modem_ssh %}<small>off (Settings → Modem)</small>{% endif %}</div>
   <div class="stat"><small>PoE draw</small><b>{{ "%.2f"|format(m.latest.poe_w) if m.latest.poe_w is not none else "–" }} <small>W</small></b><small>{{ "%.2f"|format(m.latest.poe_v) if m.latest.poe_v is not none else "–" }} V · {{ m.latest.poe_ma|round|int if m.latest.poe_ma is not none else "–" }} mA</small></div>
   <div class="stat"><small>Supply voltage</small><b>{{ (m.latest.supply_mv / 1000)|round(3) if m.latest.supply_mv else "–" }} <small>V</small></b></div>
 </div>
-{% if m.heat == "alert" %}<div class="banner err">Modem is very hot ({{ "%.0f"|format(m.temp) }} °C, alert at {{ m.alert }} °C).</div>
-{% elif m.heat == "warn" %}<div class="banner">Modem is hot ({{ "%.0f"|format(m.temp) }} °C, warning at {{ m.warn }} °C).</div>{% endif %}
+{% if m.heat == "alert" %}<div class="banner err">Modem is very hot ({{ m.temp|deg }} {{ tunit }}, alert at {{ m.alert|deg }} {{ tunit }}).</div>
+{% elif m.heat == "warn" %}<div class="banner">Modem is hot ({{ m.temp|deg }} {{ tunit }}, warning at {{ m.warn|deg }} {{ tunit }}).</div>{% endif %}
 {% if m.slow %}<div class="banner err">{{ m.slow }}</div>{% endif %}
 <div class="grid2">
   {% for title, unit, names in charts %}
@@ -131,7 +137,8 @@
 <script>
 (function () {
   var until = Date.now() / 1000, since = until - {{ hours }} * 3600;
-  var charts = {{ charts|tojson }}, warn = {{ m.warn }}, alert = {{ m.alert }};
+  var charts = {{ charts|tojson }}, warn = {{ m.warn|deg|int }}, alert = {{ m.alert|deg|int }}, tunit = {{ tunit|tojson }};
+  function deg(c) { return tunit === "°F" ? c * 9 / 5 + 32 : c; }
   var palette = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#9333ea", "#0891b2", "#db2777"];
   var names = [];
   charts.forEach(function (c) { c[2].forEach(function (n) { names.push(n[0]); }); });
@@ -139,11 +146,11 @@
     .then(function (r) { return r.json(); }).then(function (d) {
       charts.forEach(function (c, i) {
         var useMax = c[0] === "Temperature";
-        wwChart(document.getElementById("h-" + (i + 1)), {unit: c[1], title: c[0], from: since, to: until,
+        wwChart(document.getElementById("h-" + (i + 1)), {unit: useMax ? tunit : c[1], title: c[0], from: since, to: until,
           limits: useMax ? [{y: warn, label: "warn " + warn, color: "var(--warn)"}, {y: alert, label: "alert " + alert}] : [],
           series: c[2].map(function (n, j) {
             return {label: n[1], color: palette[j % palette.length],
-                    points: (d[n[0]] || []).map(function (p) { return [p[0], useMax ? p[3] : p[1]]; })};
+                    points: (d[n[0]] || []).map(function (p) { return [p[0], useMax ? deg(p[3]) : p[1]]; })};
           })});
       });
     });

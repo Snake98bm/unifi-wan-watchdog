@@ -27,7 +27,7 @@ from bounce import Bouncer
 from capture import Capturer, schedule_slot
 from modem import SSH_SENSORS, ModemSensors, ModemStore, ModemWatch
 from monitor import Monitor
-from speedtest import SpeedStore, SpeedTester, by_setup, link_text
+from speedtest import SpeedStore, SpeedTester, by_setup, chart_data, link_text, parse_schedule
 from store import migrate_wan_keys, wan_label_map, Events, Probes, Settings
 from unifi import UniFi, UniFiError
 from version import VERSION
@@ -200,9 +200,37 @@ failed_logins = {}  # ip -> [timestamps]
 failed_tokens = {}  # ip -> [timestamps] of bad API tokens
 
 
+@app.template_filter("clock")
+def fmt_clock(text):
+    """'19:00' -> '7:00 PM', also inside 'tomorrow 01:30'."""
+    return re.sub(r"(\d\d):(\d\d)", lambda m: f"{int(m[1]) % 12 or 12}:{m[2]} {'PM' if int(m[1]) > 11 else 'AM'}", text)
+
+
+@app.template_filter("linkspeed")
+def fmt_linkspeed(mbps):
+    """1000 -> '1 Gbps', 2500 -> '2.5 Gbps', 100 -> '100 Mbps'; '' when unknown."""
+    if not mbps:
+        return ""
+    return f"{mbps / 1000:g} Gbps" if mbps >= 1000 else f"{mbps} Mbps"
+
+
 @app.template_filter("when")
 def fmt_when(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "never"
+
+
+@app.template_filter("deg")
+def fmt_deg(celsius):
+    """A stored °C reading as a whole number in the unit chosen on the Settings page (its name is tunit)."""
+    try:
+        return f"{config.show_temp(float(celsius), settings.get('temp_unit')):.0f}"
+    except (TypeError, ValueError):
+        return "–"
+
+
+@app.context_processor
+def temp_unit():
+    return {"tunit": "°C" if settings.get("temp_unit") == "C" else "°F"}
 
 
 @app.template_filter("dur")
@@ -341,14 +369,14 @@ def logout():
     return redirect(url_for("login"))
 
 
-def spark(points, limit=None, height=30):
+def spark(points, limit=None, height=30, pad=2):
     """[[ts, value], ...] -> SVG polyline points (viewBox 0 0 100 height) and the y of a limit line."""
     pts = [(p[0], p[1]) for p in points if p[1] is not None]
     if len(pts) < 2:
         return None
     t0, t1 = pts[0][0], pts[-1][0]
     vals = [v for _, v in pts] + ([limit] if limit is not None else [])
-    lo, hi = min(vals) - 2, max(vals) + 2
+    lo, hi = min(vals) - pad, max(vals) + pad
 
     def y(v):
         return round(height - (v - lo) / (hi - lo) * height, 2)
@@ -361,12 +389,16 @@ def modem_snaps():
     out, now = {}, time.time()
     for k in modem.qm_wans():
         snap = modem.snapshot(k, now)
-        ser = modem_store.series(k, ["temp", "cpu_temp"], now - 86400, now, points=96)
+        ser = modem_store.series(k, ["temp", "cpu_temp", "poe_w", "supply_mv"], now - 86400, now, points=96)
         merged = {}
         for name in ("temp", "cpu_temp"):
             for b, avg, _lo, hi in ser[name]:
                 merged[b] = max(merged.get(b, hi), hi)
         snap["spark"] = spark(sorted(merged.items()), snap["warn"])
+        for name, pad in (("poe_w", 0.2), ("supply_mv", 50)):          # a small margin, so a steady line stays flat
+            snap[name + "_spark"] = sp = spark([(b, avg) for b, avg, _lo, _hi in ser[name]], pad=pad)
+            if sp:
+                sp.update(min=min(p[2] for p in ser[name]), max=max(p[3] for p in ser[name]))
         out[k] = snap
     return out
 
@@ -420,6 +452,32 @@ def _range():
 
 def _hours():
     return RANGES[_range()]
+
+
+@app.post("/modem/<wan>/login-retry")
+@login_required
+def modem_login_retry(wan):
+    if wan not in modem.qm_wans():
+        abort(404)
+    capturer.allow_login(wan)
+    _, err = modem.sample(wan)
+    flash(f"The modem sign-in still doesn't work: {err}" if err else "The modem sign-in works", "error" if err else "ok")
+    return redirect(url_for("modem_page", wan=wan))
+
+
+@app.post("/modem/<wan>/forget-host-key")
+@login_required
+def modem_forget_host_key(wan):
+    if wan not in modem.qm_wans():
+        abort(404)
+    modem_sensors.forget_host_key()
+    events.add("warn", wan, "Stored modem SSH host key forgotten from the web page; the next read trusts the "
+                            "modem's current key")
+    modem.sensor_page(wan)
+    err = modem.sensor_error.get(wan)
+    flash(f"Host key forgotten, but the sensors still can't be read: {err}" if err else
+          "Host key forgotten - the sensors can be read", "error" if err else "ok")
+    return redirect(url_for("modem_page", wan=wan, tab="health"))
 
 
 @app.get("/api/modem/<wan>/signal")
@@ -583,7 +641,7 @@ def all_settings():
 def settings_page(values=None, new_token=None):
     values = settings.data if values is None else values
     return render_template("settings.html", s=monitor.snapshot(), values=values, fields=config.FIELDS,
-                           groups=config.GROUPS, schedules=config.SCHEDULES,
+                           groups=config.GROUPS, schedules=config.SCHEDULES, temp_units=config.TEMP_UNITS,
                            wan_names={k: settings.data[f"{k}_label"] for k in config.WAN_KEYS},
                            defaults={k: f[3] for k, f in config.FIELDS.items()},
                            codes={k: bool(v) or k in capture_auth() for k, v in capture_codes().items()},
@@ -835,15 +893,66 @@ def speed_page():
     except ValueError:
         days = 30
     days = max(1, min(days, speed_store.keep_days))
-    rows = speed_store.recent(time.time() - days * 86400)
+    now = time.time()
+    tests = speed_store.recent(now - days * 86400, limit=20000)      # the graphs cover the whole period
+    rows = tests[:1000]                                              # the table shows the newest
+    labels = {w.key: w.label for w in monitor.wans}
     for r in rows:
         r["link_text"] = link_text(r.get("link"))
         link = r.get("link") or {}
         r["per_mhz"] = round(r["down_mbps"] / link["total_mhz"], 2)             if r["down_mbps"] and link.get("kind") == "cell" and link.get("total_mhz") else None
         r["of_sync"] = round(100 * r["down_mbps"] * 1000 / link["sync_down"])             if r["down_mbps"] and link.get("kind") == "dsl" and link.get("sync_down") else None
-    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, {w.key: w.label for w in monitor.wans}), days=days,
+    return render_template("speed.html", s=monitor.snapshot(), rows=rows, setups=by_setup(rows, labels), days=days,
+                           charts=chart_data(tests, labels), chart_from=round(now - days * 86400), chart_to=round(now),
                            running=speed.snapshot(), next_run=speed.next_run(datetime.now()),
-                           targets=speed.targets())
+                           targets=speed.targets(), schedule=schedule_rows(labels))
+
+
+def schedule_rows(labels):
+    """[{"entry": "19:00=wan1", "time": "7:00 PM", "wan", "label"}] for the page; wan "" = every WAN."""
+    names = {**labels, "vpn": monitor.vpn_label}
+    return [{"entry": f"{h:02d}:{m:02d}" + (f"={key}" if key else ""), "time": fmt_clock(f"{h:02d}:{m:02d}"),
+             "wan": key, "label": names.get(key, key)} for h, m, key in speed.schedule()]
+
+
+@app.post("/speed/schedule")
+@login_required
+def speed_schedule_change():
+    """The Schedule card: action=add (time=HH:MM, wan=wan1|wan2|vpn or nothing for every WAN), remove (entry=) or
+    switch (enabled=on). Saved in the same settings as the Settings page."""
+    action = _form_or_json("action")
+    entries = [e for e in str(settings.get("speedtest_times") or "").split(", ") if e]
+    if action == "switch":
+        change = {"speedtest_enabled": _form_or_json("enabled") in ("on", True)}
+        done = "Scheduled speed tests are " + ("on" if change["speedtest_enabled"] else "off")
+    elif action == "add":
+        at, wan = str(_form_or_json("time") or "").strip(), str(_form_or_json("wan") or "")
+        try:
+            (h, m, key), = parse_schedule(f"{at}={wan}" if wan else at)
+        except ValueError:
+            return _schedule_answer(["pick a time and a WAN from the list"], "")
+        entry = f"{h:02d}:{m:02d}" + (f"={key}" if key else "")
+        if entry in entries or (key.startswith("wan") and entry[:5] in entries):
+            return _schedule_answer(["that test is already on the schedule"], "")
+        change, done = {"speedtest_times": ", ".join(entries + [entry])}, "Speed test added to the schedule"
+    elif action == "remove":
+        entry = _form_or_json("entry")
+        if entry not in entries:
+            return _schedule_answer(["that test isn't on the schedule any more"], "")
+        change = {"speedtest_times": ", ".join(e for e in entries if e != entry)}
+        done = "Speed test removed from the schedule"
+    else:
+        abort(400)
+    source = f"API token '{g.api_token['name']}'" if is_api() else "the web page"
+    return _schedule_answer(save_settings(change, partial=True, source=source), done)
+
+
+def _schedule_answer(errors, done):
+    if is_api():
+        return jsonify(ok=not errors, error="; ".join(errors) or None, speedtest_times=settings.get("speedtest_times"),
+                       enabled=settings.get("speedtest_enabled")), (400 if errors else 200)
+    flash("; ".join(errors) if errors else done, "error" if errors else "ok")
+    return redirect(url_for("speed_page") + "#schedule")
 
 
 @app.post("/speed/run")
@@ -853,7 +962,7 @@ def speed_run():
     if is_api():
         keys = [k for k, _ in speed.targets() if only is None or k == only]
         if not keys:
-            return jsonify(ok=False, error="nothing to test (unknown WAN, or it's turned off)"), 400
+            return jsonify(ok=False, error="nothing to test (unknown WAN, or a VPN that isn't tested)"), 400
         waits = {k: api_limits.check(f"speed:{k}", API_SPEED_EVERY) for k in keys}
         if any(waits.values()):
             for k, w in waits.items():          # give back the slots of the WANs that weren't refused

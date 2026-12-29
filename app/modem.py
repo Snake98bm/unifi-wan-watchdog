@@ -20,6 +20,7 @@ Checks (logged once when they start and when they clear)
 Values meaning "no signal" (RSRP -140, SINR -20, -32768, null) are kept as NULL and shown as "-", never "Poor".
 """
 import json
+import math
 import os
 import re
 import sqlite3
@@ -29,6 +30,8 @@ import threading
 import time
 from collections import deque
 
+from bounce import HOST_KEY_CHANGED
+from config import show_temp
 from store import make_tables
 
 # ---------- signal quality (QManager types/modem-status.ts) ----------
@@ -49,7 +52,7 @@ def norm(v, metric):
         f = float(v)
     except (TypeError, ValueError):
         return None
-    if f in SENTINELS[metric]:
+    if not math.isfinite(f) or f in SENTINELS[metric]:
         return None
     return int(f) if f == int(f) else f
 
@@ -159,7 +162,13 @@ class ModemStore:
 
     def add_signal(self, wan, entries):
         """QManager history entries; ones already stored (same ts) are skipped. Returns how many were new."""
-        rows = [signal_row(e) for e in entries if isinstance(e, dict) and e.get("ts")]
+        rows = []
+        for e in entries:
+            try:
+                if isinstance(e, dict) and e.get("ts"):
+                    rows.append(signal_row(e))
+            except (TypeError, ValueError, OverflowError):   # one bad entry doesn't cost the others
+                continue
         cols = SIG_COLS + BEST_COLS + ["lte_chains", "nr_chains"]
         sql = (f"INSERT OR IGNORE INTO signal (wan, ts, {', '.join(cols)}) "
                f"VALUES (?, ?, {', '.join('?' * len(cols))})")
@@ -269,9 +278,19 @@ def table_values(page_html):
 
 def _num(v):
     try:
-        return float(str(v).strip())
+        f = float(str(v).strip())
     except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None
+
+
+def _celsius(vals, *names):
+    """The first of these sensors the modem has; -273 is what it prints for one that isn't there."""
+    for n in names:
+        f = _num(vals.get(n))
+        if f is not None and f > -100:
+            return f
+    return None
 
 
 def capture_metrics(pages):
@@ -280,8 +299,9 @@ def capture_metrics(pages):
     for key, body in pages.items():
         vals = table_values(body)
         if "QTEMP" in key:
-            m["cpu_temp"] = _num(vals.get("cpuss-0-usr"))
-            m["ambient_temp"] = _num(vals.get("modem-ambient-usr"))
+            cpu = _num(vals.get("cpuss-0-usr") or vals.get("cpuss-0"))      # RM520, RM551
+            m["cpu_temp"] = cpu if cpu is not None and cpu > -50 else None    # -273 = no such sensor
+            m["ambient_temp"] = _celsius(vals, "modem-ambient-usr")
             pa = [_num(vals.get(k)) for k in ("modem-lte-sub6-pa1", "modem-lte-sub6-pa2")]
             pa = [x for x in pa if x is not None and -50 < x < 150]
             m["pa_temp"] = max(pa) if pa else None
@@ -322,6 +342,12 @@ def _dig(data, dotted):
     return cur
 
 
+def tidy_status(data):
+    """The status without sections of an unexpected type (another modem or firmware), so the pages can rely on them."""
+    return {k: v for k, v in data.items()
+            if isinstance(v, dict) or k not in ("network", "device", "lte", "nr", "signal_per_antenna")}
+
+
 def status_metrics(data):
     """QManager fetch_data.sh (JSON, or its flattened saved table) -> {metric: value}."""
     spa = {f"{r}_{m}": _dig(data, f"signal_per_antenna.{r}_{m}") for r, _ in RATS for m in METRICS}
@@ -336,7 +362,7 @@ def status_metrics(data):
 
 
 # ---------- the modem's own sensors over SSH (read-only forced command, see modem/install-sensors-key.sh) ----------
-# sysfs name -> (metric, label, scale): temps are in m°C, the supply rail in µV
+# sysfs name -> (metric, label, scale): temps are in m°C, the supply rail in µV. pmx65 = RM520N, pmx75 = RM551E
 SSH_SENSORS = {"pmx65_mdm_case_therm": ("case_temp", "Case", 1000),
                "pmx65_ambient_therm": ("board_temp", "Board", 1000),
                "pmk8350_xo_therm": ("xo_temp", "Crystal", 1000),
@@ -344,7 +370,15 @@ SSH_SENSORS = {"pmx65_mdm_case_therm": ("case_temp", "Case", 1000),
                "pmx65_die_temp": ("pmx_temp", "Modem power chip", 1000),
                "pmx65_pa_therm1": ("pa1_temp", "Amplifier 1", 1000),
                "pmx65_pa_therm2": ("pa2_temp", "Amplifier 2", 1000),
-               "vph_pwr": ("vph_mv", "Supply rail (mV)", 1000)}
+               "vph_pwr": ("vph_mv", "Supply rail (mV)", 1000),
+               "pmx75_sdx_case_therm": ("case_temp", "Case", 1000),
+               "pmx75_ambient_therm": ("board_temp", "Board", 1000),
+               "pmk8550_xo_therm": ("xo_temp", "Crystal", 1000),
+               "pmk8550_die_temp": ("pmic_temp", "Power chip", 1000),
+               "pmx75_die_temp": ("pmx_temp", "Modem power chip", 1000),
+               "pmx75_pa_therm1": ("pa1_temp", "Amplifier 1", 1000),
+               "pmx75_pa_therm2": ("pa2_temp", "Amplifier 2", 1000),
+               "pmx75_vph_pwr": ("vph_mv", "Supply rail (mV)", 1000)}
 
 
 def parse_sensors(text):
@@ -365,6 +399,9 @@ def parse_sensors(text):
     return out
 
 
+HOST_KEY_TEXT = "the modem's SSH host key changed (new modem or firmware?)"
+
+
 class ModemSensors:
     """ssh root@<modem> with the watchdog's key; the modem's authorized_keys locks it to printing the sensors."""
 
@@ -383,11 +420,21 @@ class ModemSensors:
             p = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=self.timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             return {}, f"{e.__class__.__name__}: {e}"
+        if p.returncode == 255 and any(s in (p.stderr or "") for s in HOST_KEY_CHANGED):
+            return {}, HOST_KEY_TEXT
         vals = parse_sensors(p.stdout)
         if p.returncode != 0 or not vals:
             err = " / ".join(x.strip() for x in (p.stderr or p.stdout).splitlines() if x.strip())[:200]
             return {}, err or f"no sensor values (exit {p.returncode})"
         return vals, None
+
+
+    def forget_host_key(self):
+        """Drop the modem's stored host key; the next read trusts the key it shows then."""
+        try:
+            os.remove(self.known_hosts)
+        except FileNotFoundError:
+            pass
 
 
 def sensors_html(vals, error=None):
@@ -452,6 +499,7 @@ class ModemWatch:
         self.slow = {}            # wan -> {"active", "streak", "text"}
         self.poe = {}             # wan -> PoeWatch
         self.sample_error = {}    # wan -> last sampler error (logged once)
+        self.sensor_error = {}    # wan -> why the SSH sensors can't be read (logged once)
         self.last_sample = {}     # wan -> ts
 
     def _s(self, key, default):
@@ -499,6 +547,7 @@ class ModemWatch:
         return 0, err
 
     def ingest_status(self, wan, ts, data):
+        data = tidy_status(data)
         with self.lock:
             self.status[wan] = {"ts": ts, "data": data}
         m = status_metrics(data)
@@ -513,6 +562,12 @@ class ModemWatch:
         if not self.sensors.configured():
             return [("modem_sensors", sensors_html({}, "no SSH key at /data/ssh/id_ed25519"))]
         vals, err = self.sensors.read()
+        if err and wan not in self.sensor_error:      # once, not at every hourly save
+            self.events.add("warn", wan, f"The modem's sensors can't be read over SSH: {err}")
+        elif not err and self.sensor_error.pop(wan, None):
+            self.events.add("info", wan, "The modem's sensors can be read again")
+        if err:
+            self.sensor_error[wan] = err
         return [("modem_sensors", sensors_html(vals, err))]
 
     def ingest_capture(self, wan, name, ts=None, check=True):
@@ -535,7 +590,7 @@ class ModemWatch:
                     self.store.add_signal(wan, [dict(spa, ts=int(ts))])     # one antenna reading per save
                 with self.lock:
                     if ts > (self.status.get(wan) or {}).get("ts", 0):
-                        self.status[wan] = {"ts": ts, "data": status}
+                        self.status[wan] = {"ts": ts, "data": tidy_status(status)}
             if check:
                 self.check(wan, ts, m)
             return m
@@ -566,6 +621,11 @@ class ModemWatch:
         self._check_heat(wan, ts)
         self._check_slow(wan, ts, m)
 
+    def _t(self, celsius):
+        """A temperature for a log line, in the unit chosen on the Settings page."""
+        unit = "C" if self._s("temp_unit", "F") == "C" else "F"
+        return f"{show_temp(celsius, unit):.0f} °{unit}"
+
     def _check_heat(self, wan, ts):
         temp, src = self.temperature(wan, ts)
         if temp is None:
@@ -584,14 +644,14 @@ class ModemWatch:
             return
         self.heat[wan] = new
         if new == "alert":
-            self.events.add("error", wan, f"Modem is VERY HOT: {temp:.0f} °C ({src}), at or above the {alert} °C "
-                                          f"alert limit - Quectel's normal range ends near 75 °C")
+            self.events.add("error", wan, f"Modem is VERY HOT: {self._t(temp)} ({src}), at or above the {self._t(alert)} "
+                                          f"alert limit - Quectel's normal range ends near {self._t(75)}")
         elif new == "warn" and old == "ok":
-            self.events.add("warn", wan, f"Modem is hot: {temp:.0f} °C ({src}), at or above the {warn} °C warning")
+            self.events.add("warn", wan, f"Modem is hot: {self._t(temp)} ({src}), at or above the {self._t(warn)} warning")
         elif new == "warn":
-            self.events.add("info", wan, f"Modem cooled to {temp:.0f} °C, below the {alert} °C alert limit")
+            self.events.add("info", wan, f"Modem cooled to {self._t(temp)}, below the {self._t(alert)} alert limit")
         else:
-            self.events.add("info", wan, f"Modem temperature back to normal: {temp:.0f} °C")
+            self.events.add("info", wan, f"Modem temperature back to normal: {self._t(temp)}")
 
     def baseline(self, wan, now):
         """Usual (most common) chains and carriers over the last 7 days while the modem was below modem_hot_c."""
@@ -609,7 +669,7 @@ class ModemWatch:
         return out
 
     def _check_slow(self, wan, ts, m):
-        if "temp" not in m:
+        if m.get("temp") is None:             # e.g. another modem's status without this field
             return
         st = self.slow.setdefault(wan, {"active": False, "streak": 0, "text": ""})
         hot = int(self._s("modem_hot_c", 60))
@@ -622,11 +682,11 @@ class ModemWatch:
         st["streak"] = st["streak"] + 1 if lost else 0
         if lost and st["streak"] >= 2 and not st["active"]:
             st["active"] = True
-            st["text"] = f"Modem may be slowing down from heat: {m['temp']:.0f} °C and " + ", ".join(lost)
+            st["text"] = f"Modem may be slowing down from heat: {self._t(m['temp'])} and " + ", ".join(lost)
             self.events.add("warn", wan, st["text"])
         elif not lost and st["active"]:
             st["active"], st["text"] = False, ""
-            self.events.add("info", wan, f"Modem back to its usual antennas and carriers ({m['temp']:.0f} °C)")
+            self.events.add("info", wan, f"Modem back to its usual antennas and carriers ({self._t(m['temp'])})")
 
     def poe_sample(self, wan, label, port_no, ts, poe):
         """Called by the monitor every check with poe_numbers(port)."""
@@ -664,7 +724,10 @@ class ModemWatch:
                 "network": (data.get("network") or {}), "device": (data.get("device") or {}),
                 "lte": data.get("lte") or {}, "nr": data.get("nr") or {},
                 "antennas": antennas(spa) if spa else None,
-                "sampler_error": self.sample_error.get(wan), "last_sample": self.last_sample.get(wan)}
+                "sampler_error": self.sample_error.get(wan), "last_sample": self.last_sample.get(wan),
+                "sensor_error": self.sensor_error.get(wan),
+                "host_key_changed": self.sensor_error.get(wan) == HOST_KEY_TEXT,
+                "login_refused": bool(self.capture and self.capture.login_refused(wan))}
 
 
 def _name_time(name):

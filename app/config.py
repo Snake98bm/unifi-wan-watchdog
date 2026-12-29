@@ -20,6 +20,7 @@ QUECTEL_AT_URL = QM + "at_cmd/send_command.sh"
 TOOLKIT_PAGES = ["https://{QUECTEL_GATEWAY}/cgi-bin/get_uptime", "https://{QUECTEL_GATEWAY}/cgi-bin/get_watchcat_status"]
 # why it dropped: last disconnect reason, LTE/5G registration (+ reject cause), data session state and details
 CAUSE_AT = ("AT+CEER", "AT+CEREG?", "AT+C5GREG?", "AT+CGACT?", "AT+CGCONTRDP")
+TEMP_UNITS = {"F": "Fahrenheit (°F)", "C": "Celsius (°C)"}
 SCHEDULES = {"hourly": "Hourly (on the hour)", "daily": "Daily (23:55)", "off": "Off"}
 
 # key: (group, label, kind, default, min, max, help)
@@ -47,12 +48,13 @@ FIELDS = {
                     "counts as offline even when its link and IP look fine, and is reset after the same 'Down "
                     "for' time. Off = probes are only shown and logged."),
     "speedtest_enabled": ("Speed test", "Run scheduled speed tests", "bool", True, None, None,
-                          "Each WAN in turn, through its own internet probe container, against Cloudflare's speed test "
+                          "Each WAN in turn (managed or not), through its own internet probe container, against Cloudflare's speed test "
                           "(speed.cloudflare.com). The result is saved with the line at that moment: carriers and channel "
                           "widths for the cellular modem, sync rates for DSL (Speed tests page). Run now works even "
                           "when this is off."),
     "speedtest_times": ("Speed test", "Run at (HH:MM, local)", "times", "01:30, 04:30, 19:00", None, None,
-                        "Comma-separated, 24-hour clock."),
+                        "Comma-separated, 24-hour clock. A plain time tests every WAN; 19:00=wan1 tests only WAN 1 "
+                        "(wan1, wan2 or vpn). Easier to change on the Speed tests page."),
     "speedtest_seconds": ("Speed test", "Seconds per direction", "int", 10, 5, 30,
                           "Download, then upload, this long each (plus 2 s of ramp-up not counted). Data used is about "
                           "speed x time: 10 s at 500 Mbps is about 0.6 GB."),
@@ -82,6 +84,8 @@ FIELDS = {
                               "reading it this often keeps all of them for the Signal page (45 days). Each read also "
                               "saves its status (temperature, carriers). It's a read from RAM, not extra AT commands. "
                               "0 = off (only the hourly saved pages)."),
+    "temp_unit": ("General", "Show temperatures in", "tempunit", "F", None, None,
+                  "On every page and in new log lines. Readings are stored, and the limits under Modem set, in °C."),
     "modem_temp_warn": ("Modem", "Warn at (°C)", "int", 70, 40, 100,
                         "Modem temperature (the higher of QManager's reading and the CPU sensor) for a warning on "
                         "its card and in the log."),
@@ -174,6 +178,11 @@ WEB_URL_RE = re.compile(r"^https?://[^\s/]+(/\S*)?$")
 MAX_BAN_URLS = 4
 
 
+def show_temp(celsius, unit):
+    """A stored °C reading as the number to show, in the chosen unit."""
+    return celsius * 9 / 5 + 32 if unit == "F" else celsius
+
+
 def _from_env(key, kind):
     if key in ("enabled", "dry_run"):
         name = "AUTOMATION" if key == "enabled" else "DRY_RUN"
@@ -243,6 +252,11 @@ def validate(form, partial=True):
                 errors.append(f"{label}: unknown WAN")
                 continue
             clean[key] = raw
+        elif kind == "tempunit":
+            if raw not in TEMP_UNITS:
+                errors.append(f"{label}: must be F or C")
+                continue
+            clean[key] = raw
         elif kind == "schedule":
             if raw not in SCHEDULES:
                 errors.append(f"{label}: unknown schedule")
@@ -274,14 +288,16 @@ def validate(form, partial=True):
             clean[key] = "\n".join(items)
         elif kind == "times":
             items = [t for t in re.split(r"[\s,;]+", str(raw).strip()) if t]
-            bad = [t for t in items if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", t)]
+            bad = [t for t in items if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d(=(wan1|wan2|vpn))?", t)]
             if bad:
-                errors.append(f"{label}: not a time (HH:MM): {bad[0]}")
+                errors.append(f"{label}: not a time (HH:MM, or HH:MM=wan1): {bad[0]}")
                 continue
             if len(items) > 24:
                 errors.append(f"{label}: at most 24 times")
                 continue
-            clean[key] = ", ".join(sorted({f"{int(t.split(':')[0]):02d}:{t.split(':')[1]}" for t in items}))
+            times = {f"{int(t.split(':')[0]):02d}:{t.split(':')[1]}" for t in items}
+            # a plain time already covers every WAN (the VPN has its own switch, so it keeps its entry)
+            clean[key] = ", ".join(sorted(t for t in times if "=wan" not in t or t[:5] not in times))
         elif kind == "tun":
             v = str(raw).strip()
             if v and not re.fullmatch(r"tun[a-z0-9]{1,12}", v):

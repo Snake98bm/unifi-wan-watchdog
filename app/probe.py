@@ -59,7 +59,7 @@ SPEED_DOWN_BYTES = 90_000_000     # per request; it refuses 100 MB or more
 SPEED_UP_BYTES = 10_000_000       # per POST
 SPEED_STREAMS = 6
 SPEED_WARMUP = 2.0                # seconds of TCP ramp-up not counted
-SPEED_MAX_AGE = 600               # an older request (e.g. found after a restart) is not run
+SPEED_MAX_AGE = 90                # an older request is not run: by then the watchdog has given up on it (START_TIMEOUT)
 SPEED_UA = "wan-watchdog-probe"
 _speed = {"thread": None, "done_id": None}
 
@@ -494,7 +494,7 @@ def main():
                 last = state
         except Exception as e:   # keep probing no matter what
             print(f"probe round failed: {e}", flush=True)
-        end = start + max(1.0, INTERVAL - (time.monotonic() - start))
+        end = max(start + INTERVAL, time.monotonic() + 1.0)   # a round every INTERVAL s, however long one takes
         while True:                      # look for a speed-test request every 2 s while waiting
             try:
                 maybe_speedtest()
