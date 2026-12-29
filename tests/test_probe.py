@@ -191,6 +191,18 @@ class ProbeMonitorTests(unittest.TestCase):
         self.run_for(5)
         self.assertEqual(self.bouncer.bounces, ["eth0"])
 
+    def test_a_check_from_before_the_link_dropped_does_not_prove_stale_data(self):
+        self.run_for(1)                                      # the last good probe round: just before the drop
+        self.gw.wan["wan2"] = {"up": False, "ip": None}
+        self.clock.t += 5
+        self.mon.check()
+        self.assertEqual(self.wan("wan2").state, "up")       # not decided yet: waits for the next probe round
+        self.state["wan2"] = "fail"
+        self.run_for(0.5)
+        self.assertEqual(self.wan("wan2").state, "down")
+        self.assertFalse(any("treating UniFi's data as stale" in m for m in self.messages()))
+        self.assertTrue(any("is DOWN" in m for m in self.messages()))
+
     def test_probe_from_another_ip_does_not_vouch(self):
         self.run_for(1)
         self.exit["wan2"] = "192.0.2.99"                     # got out, but not through AT&T's address

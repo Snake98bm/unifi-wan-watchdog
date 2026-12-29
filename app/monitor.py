@@ -103,6 +103,7 @@ class Wan:
         self.ip = None
         self.ifname = None
         self.link = None
+        self.speed = None          # the port's link speed in Mbps
         self.poe = None
         self.down_since = None
         self.private_since = None
@@ -135,6 +136,7 @@ class Wan:
         self.wrong_path_logged = False
         self.probe_doubt_logged = False   # "probe fails but the gateway's monitors say the line works" logged
         self.stale_unifi = False          # UniFi says down but the probe proves the WAN works
+        self.unifi_bad_since = None       # when UniFi started reporting no link / no IP
         # bonded DSL (AT&T): {"lines", "ts", "down": [line names down while another is up], "since", "confirmed",
         # "alerts": {key: message}} for the dashboard, and the saves' samples for the checks (dsl.py)
         self.dsl = None
@@ -171,7 +173,7 @@ class Wan:
         return {
             "key": self.key, "label": self.label, "port": self.port, "state": self.state,
             "name": "WAN " + self.key[3:] if self.key.startswith("wan") else self.key,
-            "ip": self.ip, "ifname": self.ifname, "link": self.link, "poe": self.poe,
+            "ip": self.ip, "ifname": self.ifname, "link": self.link, "speed": self.speed, "poe": self.poe,
             "down_for": int(now - self.down_since) if self.down_since else None,
             "private_for": int(now - self.private_since) if self.private_since else None,
             "last_cycle": self.last_cycle, "last_bounce": self.last_bounce,
@@ -801,10 +803,14 @@ class Monitor(threading.Thread):
         ip = self._wan_ip(info)
         old_state, old_ip = (w.state if w.seen else None), w.ip
         self._track_probe(w, probe)
-        if (not up or not ip) and self._probe_vouches(w):
+        bad = not up or not ip
+        w.unifi_bad_since = (w.unifi_bad_since or now) if bad else None
+        if bad and self._probe_vouches(w):
             # e.g. the UniFi Network app restarting: its first report has no WAN data. The probe just got out
-            # through this WAN's own public IP, so the WAN works and UniFi's data is what's wrong.
-            if not w.stale_unifi:
+            # through this WAN's own public IP, so the WAN works and UniFi's data is what's wrong. Only a probe
+            # round started after UniFi's report proves that; until one is in (or the last one gets too old) the
+            # WAN keeps its state and nothing is logged, because the link may just have dropped.
+            if not w.stale_unifi and float(w.probe.get("ts") or 0) > w.unifi_bad_since:
                 w.stale_unifi = True
                 self.events.add("warn", w.key, f"UniFi reports {w.label} down ({'no link' if not up else 'no IP'}) "
                                                f"but its probe is getting out through {w.ip}: treating UniFi's "
@@ -816,6 +822,7 @@ class Monitor(threading.Thread):
         w.up, w.ip = up, ip
         w.ifname = info.get("ifname") or w.ifname
         w.link = port.get("up")
+        w.speed = port.get("speed") if w.link and isinstance(port.get("speed"), int) else None
         w.poe = poe_numbers(port)
         if self.modem and w.poe:
             try:

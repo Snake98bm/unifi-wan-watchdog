@@ -206,6 +206,14 @@ def fmt_clock(text):
     return re.sub(r"(\d\d):(\d\d)", lambda m: f"{int(m[1]) % 12 or 12}:{m[2]} {'PM' if int(m[1]) > 11 else 'AM'}", text)
 
 
+@app.template_filter("linkspeed")
+def fmt_linkspeed(mbps):
+    """1000 -> '1 Gbps', 2500 -> '2.5 Gbps', 100 -> '100 Mbps'; '' when unknown."""
+    if not mbps:
+        return ""
+    return f"{mbps / 1000:g} Gbps" if mbps >= 1000 else f"{mbps} Mbps"
+
+
 @app.template_filter("when")
 def fmt_when(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "never"
@@ -361,14 +369,14 @@ def logout():
     return redirect(url_for("login"))
 
 
-def spark(points, limit=None, height=30):
+def spark(points, limit=None, height=30, pad=2):
     """[[ts, value], ...] -> SVG polyline points (viewBox 0 0 100 height) and the y of a limit line."""
     pts = [(p[0], p[1]) for p in points if p[1] is not None]
     if len(pts) < 2:
         return None
     t0, t1 = pts[0][0], pts[-1][0]
     vals = [v for _, v in pts] + ([limit] if limit is not None else [])
-    lo, hi = min(vals) - 2, max(vals) + 2
+    lo, hi = min(vals) - pad, max(vals) + pad
 
     def y(v):
         return round(height - (v - lo) / (hi - lo) * height, 2)
@@ -381,12 +389,16 @@ def modem_snaps():
     out, now = {}, time.time()
     for k in modem.qm_wans():
         snap = modem.snapshot(k, now)
-        ser = modem_store.series(k, ["temp", "cpu_temp"], now - 86400, now, points=96)
+        ser = modem_store.series(k, ["temp", "cpu_temp", "poe_w", "supply_mv"], now - 86400, now, points=96)
         merged = {}
         for name in ("temp", "cpu_temp"):
             for b, avg, _lo, hi in ser[name]:
                 merged[b] = max(merged.get(b, hi), hi)
         snap["spark"] = spark(sorted(merged.items()), snap["warn"])
+        for name, pad in (("poe_w", 0.2), ("supply_mv", 50)):          # a small margin, so a steady line stays flat
+            snap[name + "_spark"] = sp = spark([(b, avg) for b, avg, _lo, _hi in ser[name]], pad=pad)
+            if sp:
+                sp.update(min=min(p[2] for p in ser[name]), max=max(p[3] for p in ser[name]))
         out[k] = snap
     return out
 

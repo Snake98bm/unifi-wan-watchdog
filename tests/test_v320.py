@@ -1,5 +1,5 @@
-"""Checks for 3.19 (modem sign-in and sensors, probe rounds, speed tests, DSL baseline, installers).
-Run: python tests/test_v319.py"""
+"""Checks for 3.20 (modem sign-in and sensors, probe rounds, speed tests, DSL baseline, installers).
+Run: python tests/test_v320.py"""
 import os
 import shutil
 import subprocess
